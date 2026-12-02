@@ -732,12 +732,20 @@ public static class SqlStatementExtensions
     /// <param name="mode">How the change set is populated.</param>
     /// <param name="fromVersion">Change tracking version to read changes from (used by <see cref="ChangeSetMode.Changes"/>).</param>
     /// <param name="useSnapshotIsolation">When false, <see cref="ChangeSetMode.All"/> reads the source <c>WITH(NOLOCK)</c>.</param>
+    /// <param name="triggers">
+    /// Optional trigger tables (<see cref="ChangeSetMode.Changes"/> only): their changed keys are mapped to source keys and added with operation <c>T</c>.
+    /// </param>
+    /// <param name="includeTargetCandidates">
+    /// When true (<see cref="ChangeSetMode.Changes"/> only), keys in <see cref="TargetCandidatesTableName"/> are added with operation <c>C</c>.
+    /// </param>
     public static string GetChangeSetHeader(
         string sourceTableName,
         Column[] sourcePrimaryKeyColumns,
         ChangeSetMode mode,
         long fromVersion,
-        bool useSnapshotIsolation
+        bool useSnapshotIsolation,
+        SourceQueryTrigger[] triggers = null,
+        bool includeTargetCandidates = false
         )
     {
         if (sourcePrimaryKeyColumns == null || sourcePrimaryKeyColumns.Length == 0)
@@ -745,23 +753,9 @@ public static class SqlStatementExtensions
             throw new InvalidOperationException($"Missing primary key columns for table {sourceTableName}.");
         }
 
-        var columnDefinitions = string.Join(
-            ",\r\n    ",
-            sourcePrimaryKeyColumns.Select(
-                column => string.Join(
-                    ' ',
-                    column.QuoteName,
-                    column.Type,
-                    !string.IsNullOrEmpty(column.Collation) ? "COLLATE " + column.Collation : "",
-                    "NOT NULL"
-                    )
-                )
-            );
+        var columnDefinitions = GetKeyColumnDefinitions(sourcePrimaryKeyColumns);
 
-        var primaryKeyList = string.Join(
-            ", ",
-            sourcePrimaryKeyColumns.Select(column => column.QuoteName)
-            );
+        var primaryKeyList = GetQuotedColumnList(sourcePrimaryKeyColumns);
 
         var createStatement = $"""
             DROP TABLE IF EXISTS #ChangeSet;
@@ -792,7 +786,254 @@ public static class SqlStatementExtensions
             _ => throw new ArgumentOutOfRangeException(nameof(mode))
         };
 
-        return string.Concat(createStatement, "\r\n", insertStatement);
+        var header = string.Concat(createStatement, "\r\n", insertStatement);
+
+        if (mode != ChangeSetMode.Changes || ((triggers == null || triggers.Length == 0) && !includeTargetCandidates))
+        {
+            return header;
+        }
+
+        var builder = new StringBuilder(header);
+
+        // Each trigger runs in its own sp_executesql scope: a batch may only contain one CREATE TABLE per temp table name,
+        // and #ChangeSet created by this (outer) batch is visible to the nested scope.
+        foreach (var trigger in triggers ?? [])
+        {
+            _ = builder
+                .Append("\r\n\r\n-- Trigger ")
+                .Append(trigger.Id)
+                .Append(": ")
+                .Append(trigger.SourceTableName)
+                .Append("\r\nEXEC sys.sp_executesql N'")
+                .Append(
+                    string.Concat(
+                        GetTriggerChangeSetCreateStatement(trigger),
+                        "\r\n\r\n",
+                        GetTriggerChangeSetStatement(trigger, sourcePrimaryKeyColumns, fromVersion)
+                        )
+                        .Replace("'", "''", StringComparison.Ordinal)
+                    )
+                .Append("';");
+        }
+
+        if (includeTargetCandidates)
+        {
+            _ = builder
+                .Append("\r\n\r\n")
+                .Append(GetTargetCandidatesChangeSetStatement(sourcePrimaryKeyColumns));
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// Session temp table holding a trigger table's changed keys while its mapping query runs.
+    /// </summary>
+    public const string TriggerChangeSetTableName = "#TriggerChangeSet";
+
+    /// <summary>
+    /// Session temp table holding target candidate keys (loaded from the target before the source query runs).
+    /// </summary>
+    public const string TargetCandidatesTableName = "#TargetCandidates";
+
+    /// <summary>
+    /// Footer for source-query batches of tables with triggers / target candidates; drops <see cref="ChangeSetTableName"/> and <see cref="TargetCandidatesTableName"/>.
+    /// </summary>
+    public const string ExtendedChangeSetFooter = "DROP TABLE IF EXISTS #ChangeSet;\r\nDROP TABLE IF EXISTS #TargetCandidates;";
+
+    /// <summary>
+    /// Footer used after validating a trigger mapping query; drops <see cref="ChangeSetTableName"/> and <see cref="TriggerChangeSetTableName"/>.
+    /// </summary>
+    public const string TriggerValidationFooter = "DROP TABLE IF EXISTS #ChangeSet;\r\nDROP TABLE IF EXISTS #TriggerChangeSet;";
+
+    private static string GetKeyColumnDefinitions(Column[] primaryKeyColumns)
+        => string.Join(
+            ",\r\n    ",
+            primaryKeyColumns.Select(
+                column => string.Join(
+                    ' ',
+                    column.QuoteName,
+                    column.Type,
+                    !string.IsNullOrEmpty(column.Collation) ? "COLLATE " + column.Collation : "",
+                    "NOT NULL"
+                    )
+                )
+            );
+
+    private static string GetQuotedColumnList(Column[] columns, string qualifier = null)
+        => string.Join(
+            ", ",
+            columns.Select(column => string.Concat(qualifier, column.QuoteName))
+            );
+
+    private static string GetKeyEquality(Column[] primaryKeyColumns, string leftAlias, string rightAlias)
+        => string.Join(
+            " AND ",
+            primaryKeyColumns.Select(column => string.Concat(leftAlias, ".", column.QuoteName, " = ", rightAlias, ".", column.QuoteName))
+            );
+
+    /// <summary>
+    /// Trims trailing whitespace and statement terminators so a query can be embedded as a derived table.
+    /// </summary>
+    private static string TrimQuery(string query)
+        => query.TrimEnd().TrimEnd(';').TrimEnd();
+
+    /// <summary>
+    /// (Re)creates an empty <see cref="TriggerChangeSetTableName"/> with the trigger table's primary key columns plus <c>SYS_CHANGE_OPERATION</c>.
+    /// </summary>
+    public static string GetTriggerChangeSetCreateStatement(SourceQueryTrigger trigger)
+    {
+        if (trigger.PrimaryKeyColumns == null || trigger.PrimaryKeyColumns.Length == 0)
+        {
+            throw new InvalidOperationException($"Missing primary key columns for trigger table {trigger.SourceTableName}.");
+        }
+
+        return $"""
+            DROP TABLE IF EXISTS #TriggerChangeSet;
+
+            CREATE TABLE #TriggerChangeSet(
+                {GetKeyColumnDefinitions(trigger.PrimaryKeyColumns)},
+                [SYS_CHANGE_OPERATION] nchar(1) NOT NULL,
+                PRIMARY KEY CLUSTERED ({GetQuotedColumnList(trigger.PrimaryKeyColumns)})
+            );
+            """;
+    }
+
+    /// <summary>
+    /// Fills <see cref="TriggerChangeSetTableName"/> with every changed trigger key (all operations) and, only when there are changes,
+    /// adds the keys returned by the trigger mapping query to <see cref="ChangeSetTableName"/> with operation <c>T</c>.
+    /// </summary>
+    public static string GetTriggerChangeSetStatement(SourceQueryTrigger trigger, Column[] sourcePrimaryKeyColumns, long fromVersion)
+    {
+        var triggerKeyList = GetQuotedColumnList(trigger.PrimaryKeyColumns);
+        var notNull = string.Join(
+            " AND ",
+            sourcePrimaryKeyColumns.Select(column => string.Concat("m.", column.QuoteName, " IS NOT NULL"))
+            );
+
+        return $"""
+            INSERT INTO #TriggerChangeSet ({triggerKeyList}, [SYS_CHANGE_OPERATION])
+                SELECT  {GetQuotedColumnList(trigger.PrimaryKeyColumns, "ct.")},
+                        ct.SYS_CHANGE_OPERATION
+                    FROM CHANGETABLE(CHANGES {trigger.SourceTableName}, {fromVersion.ToString(CultureInfo.InvariantCulture)}) AS ct;
+
+            IF @@ROWCOUNT > 0
+            INSERT INTO #ChangeSet ({GetQuotedColumnList(sourcePrimaryKeyColumns)}, [SYS_CHANGE_OPERATION])
+                SELECT  {GetQuotedColumnList(sourcePrimaryKeyColumns, "m.")},
+                        N'T'
+                    FROM (
+            {GetTriggerMappingSelectStatement(trigger, sourcePrimaryKeyColumns)}
+                    ) AS m
+                    WHERE   {notNull} AND
+                            NOT EXISTS (
+                                SELECT 1
+                                    FROM #ChangeSet AS cs
+                                    WHERE {GetKeyEquality(sourcePrimaryKeyColumns, "cs", "m")}
+                            );
+
+            DROP TABLE #TriggerChangeSet;
+            """;
+    }
+
+    /// <summary>
+    /// The trigger mapping query exactly as embedded at runtime (a derived table projecting the synced table's source primary key);
+    /// also compiled during validation so a mapping query that can't be embedded (CTE, <c>ORDER BY</c>, <c>OPTION</c>, missing key) fails up front.
+    /// </summary>
+    public static string GetTriggerMappingSelectStatement(SourceQueryTrigger trigger, Column[] sourcePrimaryKeyColumns)
+        => $"""
+            SELECT  DISTINCT {GetQuotedColumnList(sourcePrimaryKeyColumns, "q.")}
+                FROM (
+            {TrimQuery(trigger.Query)}
+                ) AS q
+            """;
+
+    /// <summary>
+    /// Adds keys from <see cref="TargetCandidatesTableName"/> to <see cref="ChangeSetTableName"/> with operation <c>C</c>.
+    /// </summary>
+    public static string GetTargetCandidatesChangeSetStatement(Column[] sourcePrimaryKeyColumns)
+        => $"""
+            INSERT INTO #ChangeSet ({GetQuotedColumnList(sourcePrimaryKeyColumns)}, [SYS_CHANGE_OPERATION])
+                SELECT  {GetQuotedColumnList(sourcePrimaryKeyColumns, "tc.")},
+                        N'C'
+                    FROM #TargetCandidates AS tc
+                    WHERE NOT EXISTS (
+                        SELECT 1
+                            FROM #ChangeSet AS cs
+                            WHERE {GetKeyEquality(sourcePrimaryKeyColumns, "cs", "tc")}
+                    );
+            """;
+
+    /// <summary>
+    /// (Re)creates <see cref="TargetCandidatesTableName"/> on the source session with the source primary key columns
+    /// (duplicate candidate keys are ignored).
+    /// </summary>
+    public static string GetCreateTargetCandidatesStatement(Column[] sourcePrimaryKeyColumns)
+        => $"""
+            DROP TABLE IF EXISTS #TargetCandidates;
+
+            CREATE TABLE #TargetCandidates(
+                {GetKeyColumnDefinitions(sourcePrimaryKeyColumns)},
+                PRIMARY KEY CLUSTERED ({GetQuotedColumnList(sourcePrimaryKeyColumns)}) WITH (IGNORE_DUP_KEY = ON)
+            );
+            """;
+
+    /// <summary>
+    /// Incremental source query for tables with triggers and/or target candidates: change set of own inserted/updated keys,
+    /// trigger keys and candidate keys, then the configured query. No footer: <see cref="ChangeSetTableName"/> is kept on the
+    /// session for <see cref="GetExtendedSourceQueryDeletedSelectStatement"/>, which drops it.
+    /// </summary>
+    public static string GetExtendedSourceQueryNewOrUpdatedStatement(this TableSchema tableSchema)
+        => string.Concat(
+            GetChangeSetHeader(
+                tableSchema.SourceTableName,
+                tableSchema.SourcePrimaryKeyColumns,
+                ChangeSetMode.Changes,
+                tableSchema.TargetVersion.CurrentVersion,
+                useSnapshotIsolation: false,
+                tableSchema.SourceQueryTriggers,
+                tableSchema.UseTargetCandidates
+                ),
+            "\r\n\r\n",
+            tableSchema.SourceQuery,
+            "\r\n;"
+            );
+
+    /// <summary>
+    /// Deleted keys for tables with triggers and/or target candidates: every key in <see cref="ChangeSetTableName"/>
+    /// (own changes, trigger and candidate keys) plus own deletes; keys not re-selected by the query are deleted from the target.
+    /// Ends with <see cref="ExtendedChangeSetFooter"/>.
+    /// </summary>
+    public static string GetExtendedSourceQueryDeletedSelectStatement(this TableSchema tableSchema)
+    {
+        var targetPrimaryKeyColumns = tableSchema.Columns.Where(column => column.IsPrimary).ToArray();
+
+        string Select(string alias)
+            => string.Join(
+                ",\r\n        ",
+                targetPrimaryKeyColumns.Select(
+                    targetColumn => string.Concat(
+                        alias,
+                        ".",
+                        tableSchema.SourcePrimaryKeyColumns
+                            .First(sourceColumn => StringComparer.OrdinalIgnoreCase.Equals(sourceColumn.Name, targetColumn.Name))
+                            .QuoteName,
+                        " AS ",
+                        targetColumn.QuoteName
+                        )
+                    )
+                );
+
+        return $"""
+            SELECT  {Select("cs")}
+                FROM #ChangeSet AS cs
+            UNION
+            SELECT  {Select("ct")}
+                FROM CHANGETABLE(CHANGES {tableSchema.SourceTableName}, {tableSchema.TargetVersion.CurrentVersion.ToString(CultureInfo.InvariantCulture)}) AS ct
+                WHERE ct.SYS_CHANGE_OPERATION = N'D'
+            ;
+
+            {ExtendedChangeSetFooter}
+            """;
     }
 
     /// <summary>

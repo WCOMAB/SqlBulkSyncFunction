@@ -95,7 +95,8 @@ public partial class ProcessSyncJobService(
                                 syncJob.BatchSize,
                                 globalChangeTracking,
                                 useSnapshotIsolation,
-                                useUnixEpochVersion
+                                useUnixEpochVersion,
+                                syncJob.Seed
                                 );
                         }
                         catch (SourceQueryValidationException ex)
@@ -241,7 +242,11 @@ public partial class ProcessSyncJobService(
         {
             SeedTable(targetConn, tableSchema, bulkSourceConn, scope);
         }
-        else if (tableSchema.SourceVersion.CurrentVersion.Equals(tableSchema.TargetVersion.CurrentVersion))
+        else if (
+            tableSchema.SourceVersion.CurrentVersion.Equals(tableSchema.TargetVersion.CurrentVersion) &&
+            // Opt-in target candidates can change without any source change (e.g. time-based filters).
+            !tableSchema.UseTargetCandidates
+            )
         {
             LogAlreadyUpToDate(schedule, id, area);
         }
@@ -313,6 +318,10 @@ public partial class ProcessSyncJobService(
         try
         {
             targetConn.CreateSyncTables(tableSchema, scope, logger);
+            if (tableSchema.UseTargetCandidates)
+            {
+                targetConn.LoadTargetCandidates(sourceConn, tableSchema, scope, logger);
+            }
             sourceConn.BulkCopyData(targetConn, tableSchema, scope, logger);
             targetConn.DeleteData(tableSchema, scope, logger);
             targetConn.MergeData(tableSchema, scope, logger);
@@ -320,6 +329,7 @@ public partial class ProcessSyncJobService(
         finally
         {
             targetConn.DropSyncTables(tableSchema, scope, logger);
+            sourceConn.DropSourceChangeSetTables(tableSchema, scope, logger);
         }
     }
 }

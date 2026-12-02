@@ -12,6 +12,8 @@ namespace SqlBulkSyncFunction.Models.Job;
 /// <param name="ReseedTargetIdentityAfterClear">Whether to run DBCC CHECKIDENT after clearing the target during seed.</param>
 /// <param name="SourceQuery">Optional opt-in custom source query reading from <c>#ChangeSet</c>; <c>null</c> keeps the default table sync.</param>
 /// <param name="SeedSourceQuery">Optional custom seed / full-load query (no <c>#ChangeSet</c>); only used together with <paramref name="SourceQuery"/>.</param>
+/// <param name="SourceQueryTriggers">Optional trigger tables whose changes re-evaluate rows of the source query table.</param>
+/// <param name="TargetCandidateQuery">Optional query run on the target returning keys to re-evaluate at the source.</param>
 public record SyncJobTable(
     string Id,
     string Source,
@@ -21,5 +23,7 @@ public record SyncJobTable(
     bool DeleteInsteadOfTruncate,
     bool ReseedTargetIdentityAfterClear,
     string SourceQuery = null,
-    string SeedSourceQuery = null
+    string SeedSourceQuery = null,
+    SyncJobTableSourceQueryTrigger[] SourceQueryTriggers = null,
+    string TargetCandidateQuery = null
     );

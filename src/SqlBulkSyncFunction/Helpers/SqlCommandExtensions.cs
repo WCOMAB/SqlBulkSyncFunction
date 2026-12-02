@@ -434,6 +434,89 @@ public static class SqlCommandExtensions
         }
     }
 
+    /// <summary>
+    /// Best-effort drop of the extended change set temp tables (<c>#ChangeSet</c>, <c>#TargetCandidates</c>) left on the
+    /// source session when a sync fails between the new/updated and deleted selects.
+    /// </summary>
+    public static void DropSourceChangeSetTables(
+        this SqlConnection sourceConn,
+        TableSchema tableSchema,
+        object scope,
+        ILogger logger
+        )
+    {
+        if (!tableSchema.HasExtendedChangeSet)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = sourceConn.Execute(
+                commandType: CommandType.Text,
+                commandTimeout: 180,
+                sql: SqlStatementExtensions.ExtendedChangeSetFooter
+                );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "{Scope} Failed to drop source change set temp tables: {Message}", scope, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Runs the target candidate query on the target and bulk copies the returned keys into <c>#TargetCandidates</c>
+    /// on the source session (temp table only; nothing is written to source tables).
+    /// </summary>
+    public static void LoadTargetCandidates(
+        this SqlConnection targetConn,
+        SqlConnection sourceConn,
+        TableSchema tableSchema,
+        object scope,
+        ILogger logger
+        )
+    {
+        _ = sourceConn.Execute(
+            commandType: CommandType.Text,
+            commandTimeout: 500000,
+            sql: tableSchema.CreateTargetCandidatesStatement
+            );
+
+        using var targetCmd = new SqlCommand
+        {
+            Connection = targetConn,
+            CommandType = CommandType.Text,
+            CommandText = tableSchema.TargetCandidateQuery,
+            CommandTimeout = 500000
+        };
+
+        using var reader = targetCmd.ExecuteReader();
+
+        using var bcp = new SqlBulkCopy(sourceConn)
+        {
+            DestinationTableName = SqlStatementExtensions.TargetCandidatesTableName,
+            BatchSize = tableSchema.BatchSize,
+            BulkCopyTimeout = 3600,
+            EnableStreaming = true
+        };
+
+        var readerColumnNames = Enumerable
+            .Range(0, reader.FieldCount)
+            .Select(reader.GetName)
+            .ToArray();
+
+        foreach (var sourceColumn in tableSchema.SourcePrimaryKeyColumns)
+        {
+            _ = bcp.ColumnMappings.Add(
+                readerColumnNames.First(name => StringComparer.OrdinalIgnoreCase.Equals(name, sourceColumn.Name)),
+                sourceColumn.Name
+                );
+        }
+
+        bcp.WriteToServer(reader);
+        logger.LogInformation("{Scope} {RowCount} target candidate keys loaded.", scope, bcp.RowsCopied64);
+    }
+
     private static void WriteBulkCopy(
         SqlCommand sourceCmd,
         SqlConnection targetConn,

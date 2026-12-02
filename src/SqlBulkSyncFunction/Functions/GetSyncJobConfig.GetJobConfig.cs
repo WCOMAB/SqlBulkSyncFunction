@@ -28,6 +28,9 @@ public partial class GetSyncJobConfig
             syncJobsConfig?.Value?.Jobs?.TryGetValue(id, out var jobConfig) == true &&
             StringComparer.OrdinalIgnoreCase.Equals(area, jobConfig?.Area))
         {
+            var syncJobTables = jobConfig.Tables is null
+                ? []
+                : jobConfig.ToSyncJobTables().ToDictionary(table => table.Id);
             var tables = jobConfig.Tables?.ToDictionary(
                 key => key.Key,
                 value => new SyncJobConfigTableDto(
@@ -38,7 +41,12 @@ public partial class GetSyncJobConfig
                         DeleteInsteadOfTruncate: jobConfig.DeleteInsteadOfTruncateTables.GetValueOrDefault(value.Key),
                         ReseedTargetIdentityAfterClear: jobConfig.ReseedTargetIdentityAfterClearTables.GetValueOrDefault(value.Key),
                         SourceQuery: jobConfig.SourceQueryTables.GetNonBlankValueOrDefault(value.Key),
-                        SeedSourceQuery: jobConfig.SeedSourceQueryTables.GetNonBlankValueOrDefault(value.Key)
+                        SeedSourceQuery: jobConfig.SeedSourceQueryTables.GetNonBlankValueOrDefault(value.Key),
+                        SourceQueryTriggers: syncJobTables[value.Key].SourceQueryTriggers?.ToDictionary(
+                            trigger => trigger.Id,
+                            trigger => new SyncJobConfigTableTriggerDto(trigger.Source, trigger.Query)
+                            ),
+                        TargetCandidateQuery: syncJobTables[value.Key].TargetCandidateQuery
                     )
                 ) ?? [];
             return new OkObjectResult(

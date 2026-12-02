@@ -22,7 +22,19 @@ public record SyncJobConfigTableDto(
     [property: JsonPropertyName("deleteInsteadOfTruncate")] bool DeleteInsteadOfTruncate,
     [property: JsonPropertyName("reseedTargetIdentityAfterClear")] bool ReseedTargetIdentityAfterClear,
     [property: JsonPropertyName("sourceQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string SourceQuery = null,
-    [property: JsonPropertyName("seedSourceQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string SeedSourceQuery = null
+    [property: JsonPropertyName("seedSourceQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string SeedSourceQuery = null,
+    [property: JsonPropertyName("sourceQueryTriggers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, SyncJobConfigTableTriggerDto> SourceQueryTriggers = null,
+    [property: JsonPropertyName("targetCandidateQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string TargetCandidateQuery = null
+);
+
+/// <summary>
+/// Response DTO for a source query trigger table.
+/// </summary>
+/// <param name="Table">Resolved trigger source table; null when unresolved.</param>
+/// <param name="Query">Mapping query reading <c>#TriggerChangeSet</c>.</param>
+public record SyncJobConfigTableTriggerDto(
+    [property: JsonPropertyName("table")] string Table,
+    [property: JsonPropertyName("query")] string Query
 );
 
 /// <summary>

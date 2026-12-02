@@ -59,7 +59,7 @@ public static class SyncJobConfigExtensions
         return builder.ConnectionString;
     }
 
-    private static SyncJobTable[] ToSyncJobTables(this SyncJobConfig job)
+    public static SyncJobTable[] ToSyncJobTables(this SyncJobConfig job)
     {
         var targetTableLookup = job.TargetTables?.ToLookup(
             key => key.Key,
@@ -103,6 +103,24 @@ public static class SyncJobConfigExtensions
             StringComparer.OrdinalIgnoreCase
         );
 
+        var sourceQueryTriggerTables = job.SourceQueryTriggerTables?.ToLookup(
+            key => key.Key,
+            value => value.Value,
+            StringComparer.OrdinalIgnoreCase
+        );
+
+        var sourceQueryTargetCandidateTables = job.SourceQueryTargetCandidateTables?.ToLookup(
+            key => key.Key,
+            value => value.Value,
+            StringComparer.OrdinalIgnoreCase
+        );
+
+        var sourceTableLookup = job.Tables.ToLookup(
+            key => key.Key,
+            value => value.Value,
+            StringComparer.OrdinalIgnoreCase
+        );
+
         return [.. job.Tables.Select(
             sourceTable => new SyncJobTable(
                 sourceTable.Key,
@@ -117,9 +135,41 @@ public static class SyncJobConfigExtensions
                 deleteInsteadOfTruncateTables.GetValueOrDefault(sourceTable.Key),
                 reseedTargetIdentityAfterClearTables.GetValueOrDefault(sourceTable.Key),
                 sourceQueryTables.GetNonBlankValueOrDefault(sourceTable.Key),
-                seedSourceQueryTables.GetNonBlankValueOrDefault(sourceTable.Key)
+                seedSourceQueryTables.GetNonBlankValueOrDefault(sourceTable.Key),
+                sourceQueryTriggerTables.ToSourceQueryTriggers(sourceTable.Key, sourceTableLookup),
+                sourceQueryTargetCandidateTables.GetNonBlankValueOrDefault(sourceTable.Key)
             )
         )];
+    }
+
+    /// <summary>
+    /// Resolves trigger tables for a table key (ordered by trigger key); <c>Table</c> defaults to the <c>Tables</c> entry
+    /// with the trigger key. Unresolved or blank values map to <c>null</c> and fail schema validation (never here).
+    /// </summary>
+    private static SyncJobTableSourceQueryTrigger[] ToSourceQueryTriggers(
+        this ILookup<string, Dictionary<string, SyncJobConfigSourceQueryTrigger>> lookup,
+        string key,
+        ILookup<string, string> sourceTableLookup
+        )
+    {
+        var triggers = lookup?[key]
+            .Where(value => value is not null)
+            .SelectMany(value => value)
+            .OrderBy(trigger => trigger.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(
+                trigger => new SyncJobTableSourceQueryTrigger(
+                    trigger.Key,
+                    trigger.Value?.Table is { } table && !string.IsNullOrWhiteSpace(table)
+                        ? table
+                        : sourceTableLookup[trigger.Key].FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)),
+                    trigger.Value?.Query is { } query && !string.IsNullOrWhiteSpace(query)
+                        ? query
+                        : null
+                    )
+                )
+            .ToArray();
+
+        return triggers is { Length: > 0 } ? triggers : null;
     }
 
     private static string GetNonBlankValueOrDefault(this ILookup<string, string> lookup, string key)
@@ -147,6 +197,19 @@ public static class SyncJobConfigExtensions
     private static string TryGetToken(SyncJobConfigDataSource dataSource, ConcurrentDictionary<string, string> tokenCache) => dataSource.ManagedIdentity && tokenCache.TryGetValue(dataSource.TenantId ?? string.Empty, out var sourceToken)
             ? sourceToken
             : null;
+
+    /// <summary>
+    /// Narrows a sync job to a single table (its <c>Tables</c> key, case-insensitive); all other job settings are kept.
+    /// </summary>
+    /// <returns>The narrowed job, or <c>null</c> when the job has no table with that key.</returns>
+    public static SyncJob WithTable(this SyncJob syncJob, string tableId)
+    {
+        SyncJobTable[] tables = [.. (syncJob.Tables ?? []).Where(table => StringComparer.OrdinalIgnoreCase.Equals(table.Id, tableId))];
+
+        return tables.Length == 0
+            ? null
+            : syncJob with { Tables = tables };
+    }
 
     public static LogSyncJob[] ToLogSyncJobs(this SyncJob[] syncJobs)
         => [.. syncJobs.Select(ToLogSyncJob)];

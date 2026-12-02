@@ -44,6 +44,9 @@ The function is configured through Azure App Settings / Environment variables, y
 | `SyncJobsConfig__Jobs__[key]__ReseedTargetIdentityAfterClearTables__[key]` | Optional, per table. When `true`, runs `DBCC CHECKIDENT` reseed after clearing the target during seed (only when target has an identity column).   | `true` or `false`                                                            |
 | `SyncJobsConfig__Jobs__[key]__SourceQueryTables__[key]`                    | Optional opt-in, per table. Custom source `SELECT` reading from `#ChangeSet` (changed primary keys); may select columns, join and filter rows.     | `SELECT t.[Id], t.[Name] FROM #ChangeSet AS cs INNER JOIN dbo.[MyTable] AS t ON t.[Id] = cs.[Id] WHERE t.[IsDeleted] = 0` |
 | `SyncJobsConfig__Jobs__[key]__SeedSourceQueryTables__[key]`                | Optional, per table, requires `SourceQueryTables`. Seed / full-load query without `#ChangeSet` (avoids building a temp table of all keys).        | `SELECT [Id], [Name] FROM dbo.[MyTable] WHERE [IsDeleted] = 0`               |
+| `SyncJobsConfig__Jobs__[key]__SourceQueryTriggerTables__[key]__[trigger]__Query` | Optional, per table and trigger, requires `SourceQueryTables`. Maps changed keys of a related table (`#TriggerChangeSet`) to keys of this table, so they are re-evaluated. | `SELECT t.[Id] FROM #TriggerChangeSet AS tc INNER JOIN dbo.[MyTable] AS t ON t.[CategoryId] = tc.[Id]` |
+| `SyncJobsConfig__Jobs__[key]__SourceQueryTriggerTables__[key]__[trigger]__Table` | Optional. Trigger source table; defaults to the `Tables` entry with the same key as `[trigger]`.                                       | `dbo.[Category]`                                                             |
+| `SyncJobsConfig__Jobs__[key]__SourceQueryTargetCandidateTables__[key]`     | Optional, per table, requires `SourceQueryTables`. Query run on the **target** returning keys to re-evaluate at the source on every incremental sync. | `SELECT [Id] FROM dbo.[MyTable] WHERE [Created] < DATEADD(year, -2, GETDATE())` |
 
 
 > Note:
@@ -68,7 +71,7 @@ The function is configured through Azure App Settings / Environment variables, y
 >
 > **SourceQueryTables**: Omit to keep the default table sync, which copies all source columns. When set for a table, every source read for that table goes through your query, wrapped in a generated header and footer:
 >
-> 1. **Header**: creates the temp table `#ChangeSet` with the source primary key columns (same type and collation, clustered primary key) plus `SYS_CHANGE_OPERATION` (`I`/`U`). For incremental change-tracking sync, it holds the keys of rows inserted or updated since the last synced version (deletes excluded). For seed, the first sync and FullSync, it holds all source keys (`SYS_CHANGE_OPERATION` = `I`).
+> 1. **Header**: creates the temp table `#ChangeSet` with the source primary key columns (same type and collation, clustered primary key) plus `SYS_CHANGE_OPERATION`. For incremental change-tracking sync, it holds the keys of rows inserted or updated since the last synced version (`I`/`U`, deletes excluded). It also holds keys added by `SourceQueryTriggerTables` (`T`) and `SourceQueryTargetCandidateTables` (`C`). If your query filters on `SYS_CHANGE_OPERATION`, that filter applies to those keys too. For seed, the first sync and FullSync, it holds all source keys (`SYS_CHANGE_OPERATION` = `I`).
 > 2. **Your query**: should be driven by `#ChangeSet`, so only changed rows are read. It can join other tables and filter rows with `WHERE`.
 > 3. **Footer**: drops `#ChangeSet`.
 >
@@ -90,13 +93,48 @@ The function is configured through Azure App Settings / Environment variables, y
 >
 > - **Locking**: the header's all-keys read honors `UseSnapshotIsolationSeed` / `FullSync__UseSnapshotIsolation` (otherwise `WITH(NOLOCK)`). Your query runs at the connection's isolation level: `READ COMMITTED` by default, or `SNAPSHOT` inside a seed or FullSync snapshot transaction. Add `WITH(NOLOCK)` hints in your query if you want the default path's non-blocking reads.
 > - **Deletes**: on incremental sync, target rows whose key changed at source are deleted when the key is not returned by your query. That covers both rows deleted at source and rows your `WHERE`/`JOIN` now filters out. All other returned rows are merged.
-> - **Not tracked**: change tracking only covers the configured source table, so a change in a **joined** table alone doesn't re-sync the base row. Schedule a periodic seed, or use FullSync, if that matters.
+> - **Joined tables**: by default, change tracking only covers the configured source table, so a change in a **joined** table alone doesn't re-sync the base row. Use `SourceQueryTriggerTables` and `SourceQueryTargetCandidateTables` (below), schedule a periodic seed, or use FullSync.
 > - **Re-seed after changing the query**: changing the query only affects rows that change afterwards.
-> - **Message size**: the query is carried in the queued sync job message (queue messages are limited to 64 KB), so keep it reasonably sized.
+> - **Message size**: the source query, seed query, trigger mapping queries and target candidate query of every table are carried in the queued sync job message. Queue messages are limited to 64 KB, so keep them reasonably sized.
 >
 > **SeedSourceQueryTables**: Omit to run `SourceQueryTables` over a `#ChangeSet` of all source keys for seed, first sync and FullSync. Set it to a query without `#ChangeSet` for more efficient full loads of large tables. It must return the same columns as `SourceQueryTables`.
 >
+> **SourceQueryTriggerTables**: Omit to track only the synced table. Add one entry per related table whose changes affect which rows your query returns, or what it returns for them. On every incremental sync, for each trigger:
+>
+> 1. `#TriggerChangeSet` is filled with **every** changed key of the trigger table since the last synced version: its primary key columns plus `SYS_CHANGE_OPERATION` (`I`/`U`/`D`).
+> 2. Only if there are changes, your mapping query runs. It must return this table's **source primary key column names**, and the keys it returns are added to `#ChangeSet` with `SYS_CHANGE_OPERATION` = `T`.
+> 3. Your source query then re-evaluates those rows. Rows that still match are merged, and rows that no longer match are deleted from the target.
+>
+> Trigger rules:
+>
+> - The mapping query is **one `SELECT`**, embedded as a derived table, so it can't use a CTE, `ORDER BY` or `OPTION`. Validation compiles it as embedded, so these fail validation rather than the sync. Extra columns are ignored, and `NULL` keys are skipped.
+> - The trigger table must have a primary key and change tracking enabled. Grant the sync user `VIEW CHANGE TRACKING` and `SELECT` on it.
+> - Index the join columns used by the mapping query on the source, for example `Orders(CustomerId)`. Cost scales with the number of changed trigger keys and how many rows each maps to. Renaming a category used by a million rows re-syncs a million rows.
+> - Triggers are ignored for seed, the first sync and FullSync, which read everything anyway. They are validated on every sync, and a trigger table whose change tracking retention no longer covers the last synced version fails the table with a request to re-seed.
+> - **Change tracking has no old values.** A trigger sees the *current* row. If a trigger row is deleted, or a mapping column changes (an order moves from customer A to B), the *previous* related key (customer A) can't be found. Use `SourceQueryTargetCandidateTables` for those cases.
+>
+> **SourceQueryTargetCandidateTables**: Omit unless rows can stop matching without any change a trigger can map. Examples are a parent whose last matching child was deleted or moved, and time-based filters. The query runs on the **target** at the start of each incremental sync of the table and returns the target primary key column names of rows that may no longer belong. Those keys are copied into `#TargetCandidates` on the source session (tempdb only) and added to `#ChangeSet` with `SYS_CHANGE_OPERATION` = `C`, then re-evaluated like any changed key. Finding candidates costs the source nothing; the source only re-reads the candidate keys.
+>
+> - Keep the query selective, and index its columns on the target. Candidates are re-evaluated on every sync, so return only rows that are really suspect.
+> - The query sees the target as it is when the table starts syncing. Changes from tables synced later in the same run are picked up on the next run.
+> - Tables with candidates are never skipped as "already up to date", because time-based filters can change without any source change.
+>
+>
 > Configuration from KeyVault replace `__` with `--` i.e. `SyncJobsConfig--Jobs--MySync--Tables--MyTable`
+
+## Queue endpoints
+
+Queue a job manually (Function authorization level):
+
+| Route                                         | Description                                                                                         |
+|-----------------------------------------------|-----------------------------------------------------------------------------------------------------|
+| `POST queue/{area}/{id}`                      | Incremental sync of all tables in the job.                                                          |
+| `POST queue/{area}/{id}/{seed}`               | `true`: seed all tables in the job (clear target, then bulk load). `false`: incremental sync.        |
+| `POST queue/{area}/{id}/{seed}/{tableId}`     | Same, for **one** table only. `tableId` is the table's `Tables` key (case-insensitive). Unknown keys return `404`. |
+
+> Note:
+>
+> A single-table seed (for example `POST queue/SyncTest/ProductionToDevelopment/true/TestQuery`) clears and reloads only that table, with the same rules as a full seed: `DELETE` instead of `TRUNCATE` when other tables reference it. Referencing tables are not reseeded. All other job settings (snapshot isolation, read-only seed source, FullSync) apply as for the whole job.
 
 ## Schedules
 
@@ -136,6 +174,8 @@ dotnet test --solution src/SqlBulkSyncFunction.slnx
 ```
 
 `Snapshots/DefaultPath.verified.txt` contains the SQL generated for tables without `SourceQueryTables`. It was produced on the code from before the feature, and the test fails if that SQL changes.
+
+`Snapshots/SourceQueryPath.verified.txt` and `Snapshots/SeedSourceQueryPath.verified.txt` do the same for `SourceQueryTables` tables without triggers or target candidates. They were produced on the code from before those features.
 
 ### Example local.settings.json
 
@@ -339,8 +379,13 @@ CREATE TABLE [source].[TestQuery](
   [Created] [datetime] NOT NULL
 )
 GO
--- Change tracking is only needed on the table being synced, not on joined tables
+-- Change tracking is needed on the synced table, and on joined tables only when used as triggers
 ALTER TABLE [source].[TestQuery] ENABLE CHANGE_TRACKING WITH(TRACK_COLUMNS_UPDATED = ON)
+GO
+-- Optional: lets Category renames re-sync TestQuery rows (SourceQueryTriggerTables)
+ALTER TABLE [source].[Category] ENABLE CHANGE_TRACKING
+GO
+CREATE INDEX [IX_TestQuery_CategoryId] ON [source].[TestQuery]([CategoryId])
 GO
 
 -- Seed data
@@ -363,6 +408,11 @@ GO
 GRANT SELECT ON [source].[TestQuery] TO [SyncOperator]
 GO
 GRANT SELECT ON [source].[Category] TO [SyncOperator]
+GO
+-- Only needed for the Category trigger
+GRANT VIEW CHANGE TRACKING ON [source].[Category] TO [SyncOperator]
+GO
+GRANT VIEW DEFINITION ON [source].[Category] TO [SyncOperator]
 GO
 ```
 
@@ -419,9 +469,270 @@ Optionally, add a seed / full-load query that skips building `#ChangeSet` over e
 "SyncJobsConfig__Jobs__SyncTest__SeedSourceQueryTables__TestQuery": "SELECT t.[Id], t.[Description], c.[Name] AS [CategoryName], t.[Created] FROM source.[TestQuery] AS t LEFT JOIN source.[Category] AS c ON c.[Id] = t.[CategoryId] WHERE t.[IsDeleted] = 0"
 ```
 
+Optionally, re-sync rows when their category changes (requires change tracking on `source.[Category]`, see above). `Category` isn't a key in `Tables`, so `Table` is set:
+
+```json
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTriggerTables__TestQuery__Category__Table": "source.[Category]",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTriggerTables__TestQuery__Category__Query": "SELECT t.[Id] FROM #TriggerChangeSet AS tc INNER JOIN source.[TestQuery] AS t ON t.[CategoryId] = tc.[Id]"
+```
+
 **Expected result** after a seed (`POST queue/SyncTest/SyncTest/true`):
 
 - `target.[TestQuery]` contains rows 1–3, with `CategoryName` `Hardware`, `Software` and `NULL`.
 - Row 4 is not synced.
 - Running `UPDATE source.[TestQuery] SET IsDeleted = 1 WHERE Id = 1` then an incremental sync removes row 1 from the target.
-- Running `UPDATE source.[Category] SET Name = 'HW' WHERE Id = 1` alone does **not** re-sync rows. Only changes to `source.[TestQuery]` are tracked.
+- Running `UPDATE source.[Category] SET Name = 'SW' WHERE Id = 2` then an incremental sync updates `CategoryName` of row 2 to `SW` with the Category trigger. Without the trigger, rows are **not** re-synced, because only changes to `source.[TestQuery]` are tracked.
+
+### Source query triggers and target candidates example
+
+This example syncs `Customers`, `Orders` and `OrderDetails`, but only customers and orders that match these filters:
+
+```sql
+-- <C> customer filter
+c.[Country] IN ('SE', 'UK') AND c.[CustomerStatus] IN (1, 3) AND (c.[AcceptEmail] = 1 OR c.[AcceptSMS] = 1)
+-- <O> order filter
+o.[Country] IN ('SE', 'UK') AND o.[OrderStatus] IN (1, 2, 5) AND o.[OrderDate] >= '2020-01-01'
+```
+
+- **Orders**: `<C>` and `<O>` match. Trigger `Customers` re-evaluates a customer's orders when the customer changes.
+- **OrderDetails**: their order matches `<C>` and `<O>`. Trigger `Orders` re-evaluates an order's details, and trigger `Customers` re-evaluates all details of a customer's orders.
+- **Customers**: `<C>` matches and the customer has at least one matching order.
+  - Trigger `Orders` re-evaluates the current customer of a changed order.
+  - The target candidate query re-evaluates customers left on the target without any synced order. That covers deleted and moved orders, whose previous customer change tracking can't provide.
+
+**Source (tables, change tracking, permissions):**
+
+```sql
+USE [SyncTest]
+GO
+
+CREATE TABLE [source].[Customers](
+  [CustomerId] [int] NOT NULL PRIMARY KEY,
+  [Name] [nvarchar](100) NOT NULL,
+  [Country] [char](2) NOT NULL,
+  [CustomerStatus] [tinyint] NOT NULL,
+  [AcceptEmail] [bit] NOT NULL,
+  [AcceptSMS] [bit] NOT NULL
+)
+GO
+CREATE TABLE [source].[Orders](
+  [OrderId] [int] NOT NULL PRIMARY KEY,
+  [CustomerId] [int] NOT NULL REFERENCES [source].[Customers]([CustomerId]),
+  [Country] [char](2) NOT NULL,
+  [OrderStatus] [tinyint] NOT NULL,
+  [OrderDate] [date] NOT NULL
+)
+GO
+CREATE INDEX [IX_Orders_CustomerId] ON [source].[Orders]([CustomerId])
+GO
+CREATE TABLE [source].[OrderDetails](
+  [OrderDetailId] [int] NOT NULL PRIMARY KEY,
+  [OrderId] [int] NOT NULL REFERENCES [source].[Orders]([OrderId]),
+  [Product] [nvarchar](100) NOT NULL,
+  [Quantity] [int] NOT NULL
+)
+GO
+CREATE INDEX [IX_OrderDetails_OrderId] ON [source].[OrderDetails]([OrderId])
+GO
+ALTER TABLE [source].[Customers] ENABLE CHANGE_TRACKING
+GO
+ALTER TABLE [source].[Orders] ENABLE CHANGE_TRACKING
+GO
+ALTER TABLE [source].[OrderDetails] ENABLE CHANGE_TRACKING
+GO
+
+GRANT VIEW CHANGE TRACKING, VIEW DEFINITION, SELECT ON [source].[Customers] TO [SyncOperator]
+GO
+GRANT VIEW CHANGE TRACKING, VIEW DEFINITION, SELECT ON [source].[Orders] TO [SyncOperator]
+GO
+GRANT VIEW CHANGE TRACKING, VIEW DEFINITION, SELECT ON [source].[OrderDetails] TO [SyncOperator]
+GO
+```
+
+**Target (tables and permissions):**
+
+```sql
+USE [SyncTest]
+GO
+
+CREATE TABLE [target].[Customers](
+  [CustomerId] [int] NOT NULL PRIMARY KEY,
+  [Name] [nvarchar](100) NOT NULL,
+  [Country] [char](2) NOT NULL,
+  [CustomerStatus] [tinyint] NOT NULL,
+  [AcceptEmail] [bit] NOT NULL,
+  [AcceptSMS] [bit] NOT NULL
+)
+GO
+CREATE TABLE [target].[Orders](
+  [OrderId] [int] NOT NULL PRIMARY KEY,
+  [CustomerId] [int] NOT NULL,
+  [Country] [char](2) NOT NULL,
+  [OrderStatus] [tinyint] NOT NULL,
+  [OrderDate] [date] NOT NULL
+)
+GO
+-- Used by the Customers target candidate query
+CREATE INDEX [IX_Orders_CustomerId] ON [target].[Orders]([CustomerId])
+GO
+CREATE TABLE [target].[OrderDetails](
+  [OrderDetailId] [int] NOT NULL PRIMARY KEY,
+  [OrderId] [int] NOT NULL,
+  [Product] [nvarchar](100) NOT NULL,
+  [Quantity] [int] NOT NULL
+)
+GO
+
+GRANT SELECT, INSERT, DELETE, UPDATE, ALTER ON [target].[Customers] TO [SyncOperatorTarget]
+GO
+GRANT SELECT, INSERT, DELETE, UPDATE, ALTER ON [target].[Orders] TO [SyncOperatorTarget]
+GO
+GRANT SELECT, INSERT, DELETE, UPDATE, ALTER ON [target].[OrderDetails] TO [SyncOperatorTarget]
+GO
+```
+
+**Queries** (shown formatted; in configuration each must be a single line):
+
+```sql
+-- SourceQueryTables__Orders
+SELECT  o.[OrderId], o.[CustomerId], o.[Country], o.[OrderStatus], o.[OrderDate]
+    FROM #ChangeSet AS cs
+        INNER JOIN source.[Orders] AS o ON o.[OrderId] = cs.[OrderId]
+        INNER JOIN source.[Customers] AS c ON c.[CustomerId] = o.[CustomerId]
+    WHERE   c.[Country] IN ('SE', 'UK') AND c.[CustomerStatus] IN (1, 3) AND (c.[AcceptEmail] = 1 OR c.[AcceptSMS] = 1)
+        AND o.[Country] IN ('SE', 'UK') AND o.[OrderStatus] IN (1, 2, 5) AND o.[OrderDate] >= '2020-01-01'
+
+-- SourceQueryTriggerTables__Orders__Customers__Query: a customer changed, re-evaluate its orders
+SELECT o.[OrderId] FROM #TriggerChangeSet AS tc INNER JOIN source.[Orders] AS o ON o.[CustomerId] = tc.[CustomerId]
+
+-- SourceQueryTables__OrderDetails
+SELECT  od.[OrderDetailId], od.[OrderId], od.[Product], od.[Quantity]
+    FROM #ChangeSet AS cs
+        INNER JOIN source.[OrderDetails] AS od ON od.[OrderDetailId] = cs.[OrderDetailId]
+        INNER JOIN source.[Orders] AS o ON o.[OrderId] = od.[OrderId]
+        INNER JOIN source.[Customers] AS c ON c.[CustomerId] = o.[CustomerId]
+    WHERE   c.[Country] IN ('SE', 'UK') AND c.[CustomerStatus] IN (1, 3) AND (c.[AcceptEmail] = 1 OR c.[AcceptSMS] = 1)
+        AND o.[Country] IN ('SE', 'UK') AND o.[OrderStatus] IN (1, 2, 5) AND o.[OrderDate] >= '2020-01-01'
+
+-- SourceQueryTriggerTables__OrderDetails__Orders__Query: an order changed, re-evaluate its details
+SELECT od.[OrderDetailId] FROM #TriggerChangeSet AS tc INNER JOIN source.[OrderDetails] AS od ON od.[OrderId] = tc.[OrderId]
+
+-- SourceQueryTriggerTables__OrderDetails__Customers__Query: a customer changed, re-evaluate details of its orders
+SELECT od.[OrderDetailId] FROM #TriggerChangeSet AS tc INNER JOIN source.[Orders] AS o ON o.[CustomerId] = tc.[CustomerId] INNER JOIN source.[OrderDetails] AS od ON od.[OrderId] = o.[OrderId]
+
+-- SourceQueryTables__Customers
+SELECT  c.[CustomerId], c.[Name], c.[Country], c.[CustomerStatus], c.[AcceptEmail], c.[AcceptSMS]
+    FROM #ChangeSet AS cs
+        INNER JOIN source.[Customers] AS c ON c.[CustomerId] = cs.[CustomerId]
+    WHERE   c.[Country] IN ('SE', 'UK') AND c.[CustomerStatus] IN (1, 3) AND (c.[AcceptEmail] = 1 OR c.[AcceptSMS] = 1)
+        AND EXISTS (
+            SELECT 1
+                FROM source.[Orders] AS o
+                WHERE   o.[CustomerId] = c.[CustomerId]
+                    AND o.[Country] IN ('SE', 'UK') AND o.[OrderStatus] IN (1, 2, 5) AND o.[OrderDate] >= '2020-01-01'
+        )
+
+-- SourceQueryTriggerTables__Customers__Orders__Query: an order changed, re-evaluate its current customer
+SELECT o.[CustomerId] FROM #TriggerChangeSet AS tc INNER JOIN source.[Orders] AS o ON o.[OrderId] = tc.[OrderId]
+
+-- SourceQueryTargetCandidateTables__Customers (runs on the target): customers without any synced order
+SELECT c.[CustomerId] FROM target.[Customers] AS c WHERE NOT EXISTS (SELECT 1 FROM target.[Orders] AS o WHERE o.[CustomerId] = c.[CustomerId])
+```
+
+**Configuration** (`local.settings.json`, added to the `SyncTest` job's `Values`):
+
+```json
+"SyncJobsConfig__Jobs__SyncTest__Tables__Customers": "source.[Customers]",
+"SyncJobsConfig__Jobs__SyncTest__Tables__Orders": "source.[Orders]",
+"SyncJobsConfig__Jobs__SyncTest__Tables__OrderDetails": "source.[OrderDetails]",
+"SyncJobsConfig__Jobs__SyncTest__TargetTables__Customers": "target.[Customers]",
+"SyncJobsConfig__Jobs__SyncTest__TargetTables__Orders": "target.[Orders]",
+"SyncJobsConfig__Jobs__SyncTest__TargetTables__OrderDetails": "target.[OrderDetails]",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTables__Orders": "SELECT o.[OrderId], o.[CustomerId], o.[Country], o.[OrderStatus], o.[OrderDate] FROM #ChangeSet AS cs INNER JOIN source.[Orders] AS o ON o.[OrderId] = cs.[OrderId] INNER JOIN source.[Customers] AS c ON c.[CustomerId] = o.[CustomerId] WHERE c.[Country] IN ('SE', 'UK') AND c.[CustomerStatus] IN (1, 3) AND (c.[AcceptEmail] = 1 OR c.[AcceptSMS] = 1) AND o.[Country] IN ('SE', 'UK') AND o.[OrderStatus] IN (1, 2, 5) AND o.[OrderDate] >= '2020-01-01'",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTriggerTables__Orders__Customers__Query": "SELECT o.[OrderId] FROM #TriggerChangeSet AS tc INNER JOIN source.[Orders] AS o ON o.[CustomerId] = tc.[CustomerId]",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTables__OrderDetails": "SELECT od.[OrderDetailId], od.[OrderId], od.[Product], od.[Quantity] FROM #ChangeSet AS cs INNER JOIN source.[OrderDetails] AS od ON od.[OrderDetailId] = cs.[OrderDetailId] INNER JOIN source.[Orders] AS o ON o.[OrderId] = od.[OrderId] INNER JOIN source.[Customers] AS c ON c.[CustomerId] = o.[CustomerId] WHERE c.[Country] IN ('SE', 'UK') AND c.[CustomerStatus] IN (1, 3) AND (c.[AcceptEmail] = 1 OR c.[AcceptSMS] = 1) AND o.[Country] IN ('SE', 'UK') AND o.[OrderStatus] IN (1, 2, 5) AND o.[OrderDate] >= '2020-01-01'",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTriggerTables__OrderDetails__Orders__Query": "SELECT od.[OrderDetailId] FROM #TriggerChangeSet AS tc INNER JOIN source.[OrderDetails] AS od ON od.[OrderId] = tc.[OrderId]",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTriggerTables__OrderDetails__Customers__Query": "SELECT od.[OrderDetailId] FROM #TriggerChangeSet AS tc INNER JOIN source.[Orders] AS o ON o.[CustomerId] = tc.[CustomerId] INNER JOIN source.[OrderDetails] AS od ON od.[OrderId] = o.[OrderId]",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTables__Customers": "SELECT c.[CustomerId], c.[Name], c.[Country], c.[CustomerStatus], c.[AcceptEmail], c.[AcceptSMS] FROM #ChangeSet AS cs INNER JOIN source.[Customers] AS c ON c.[CustomerId] = cs.[CustomerId] WHERE c.[Country] IN ('SE', 'UK') AND c.[CustomerStatus] IN (1, 3) AND (c.[AcceptEmail] = 1 OR c.[AcceptSMS] = 1) AND EXISTS (SELECT 1 FROM source.[Orders] AS o WHERE o.[CustomerId] = c.[CustomerId] AND o.[Country] IN ('SE', 'UK') AND o.[OrderStatus] IN (1, 2, 5) AND o.[OrderDate] >= '2020-01-01')",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTriggerTables__Customers__Orders__Query": "SELECT o.[CustomerId] FROM #TriggerChangeSet AS tc INNER JOIN source.[Orders] AS o ON o.[OrderId] = tc.[OrderId]",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryTargetCandidateTables__Customers": "SELECT c.[CustomerId] FROM target.[Customers] AS c WHERE NOT EXISTS (SELECT 1 FROM target.[Orders] AS o WHERE o.[CustomerId] = c.[CustomerId])"
+```
+
+**Check query** (run on the target after each step):
+
+```sql
+SELECT 'Customers' AS [Table], STRING_AGG(CAST([CustomerId] AS varchar(10)), ',') WITHIN GROUP (ORDER BY [CustomerId]) AS [Keys] FROM [target].[Customers]
+UNION ALL
+SELECT 'Orders', STRING_AGG(CAST([OrderId] AS varchar(10)), ',') WITHIN GROUP (ORDER BY [OrderId]) FROM [target].[Orders]
+UNION ALL
+SELECT 'OrderDetails', STRING_AGG(CAST([OrderDetailId] AS varchar(10)), ',') WITHIN GROUP (ORDER BY [OrderDetailId]) FROM [target].[OrderDetails]
+```
+
+**Step 1: insert seed data, then seed** (`POST queue/SyncTest/SyncTest/true`):
+
+```sql
+INSERT INTO [source].[Customers] ([CustomerId], [Name], [Country], [CustomerStatus], [AcceptEmail], [AcceptSMS])
+  VALUES (1, 'Alice', 'SE', 1, 1, 0),  -- in
+         (2, 'Bob',   'UK', 3, 0, 1),  -- in
+         (3, 'Carl',  'DE', 1, 1, 1),  -- out: country
+         (4, 'Dana',  'SE', 2, 1, 0),  -- out: status
+         (5, 'Eve',   'SE', 1, 0, 0)   -- out: no consent
+INSERT INTO [source].[Orders] ([OrderId], [CustomerId], [Country], [OrderStatus], [OrderDate])
+  VALUES (101, 1, 'SE', 1, '2021-05-01'),  -- in
+         (102, 1, 'SE', 3, '2021-06-01'),  -- out: order status
+         (103, 2, 'UK', 2, '2019-12-31'),  -- out: order date
+         (104, 2, 'UK', 5, '2022-01-10'),  -- in
+         (105, 3, 'DE', 1, '2022-01-01'),  -- out: country
+         (106, 4, 'SE', 1, '2022-02-01')   -- out: customer 4 status
+INSERT INTO [source].[OrderDetails] ([OrderDetailId], [OrderId], [Product], [Quantity])
+  VALUES (1001, 101, 'Pen', 1),
+         (1002, 101, 'Ink', 2),
+         (1003, 102, 'Pad', 1),
+         (1004, 104, 'Cup', 3),
+         (1005, 106, 'Mug', 1)
+GO
+```
+
+| Table        | Expected keys after step 1 |
+|--------------|----------------------------|
+| Customers    | 1,2                        |
+| Orders       | 101,104                    |
+| OrderDetails | 1001,1002,1004             |
+
+**Step 2: changes resolved by triggers, then one incremental sync** (`POST queue/SyncTest/SyncTest`):
+
+```sql
+UPDATE [source].[Customers] SET [CustomerStatus] = 1 WHERE [CustomerId] = 4  -- customer now matches: brings in order 106 and detail 1005
+UPDATE [source].[Orders] SET [OrderStatus] = 2 WHERE [OrderId] = 102         -- order now matches: brings in detail 1003
+UPDATE [source].[Orders] SET [OrderStatus] = 4 WHERE [OrderId] = 104         -- order leaves the filter: removes 104, detail 1004 and customer 2 (no matching order left)
+INSERT INTO [source].[Customers] ([CustomerId], [Name], [Country], [CustomerStatus], [AcceptEmail], [AcceptSMS])
+  VALUES (6, 'Fia', 'UK', 3, 1, 0)
+INSERT INTO [source].[Orders] ([OrderId], [CustomerId], [Country], [OrderStatus], [OrderDate])
+  VALUES (108, 6, 'UK', 5, '2024-03-01')
+INSERT INTO [source].[OrderDetails] ([OrderDetailId], [OrderId], [Product], [Quantity])
+  VALUES (1006, 108, 'Box', 1)
+GO
+```
+
+| Table        | Expected keys after step 2      |
+|--------------|---------------------------------|
+| Customers    | 1,4,6                           |
+| Orders       | 101,102,106,108                 |
+| OrderDetails | 1001,1002,1003,1005,1006        |
+
+**Step 3: changes that need target candidates, then up to two incremental syncs.** Two syncs are needed when `Customers` syncs before `Orders` in the same run.
+
+```sql
+DELETE FROM [source].[OrderDetails] WHERE [OrderDetailId] = 1005
+DELETE FROM [source].[Orders] WHERE [OrderId] = 106                   -- deleted: change tracking has no CustomerId, the candidate query removes customer 4
+UPDATE [source].[Orders] SET [CustomerId] = 1 WHERE [OrderId] = 108   -- moved: the trigger re-evaluates customer 1, the candidate query removes customer 6
+GO
+```
+
+| Table        | Expected keys after step 3 |
+|--------------|----------------------------|
+| Customers    | 1                          |
+| Orders       | 101,102,108                |
+| OrderDetails | 1001,1002,1003,1006        |
+
+Without `SourceQueryTargetCandidateTables__Customers`, customers 4 and 6 stay on the target after step 3.

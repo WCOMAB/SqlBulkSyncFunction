@@ -46,6 +46,20 @@ public partial class QueueGlobalChangeTracking(
         CancellationToken cancellationToken
     ) => await GetQueueGlobalChangeTrackingResult(req, area, id, seed, cancellationToken);
 
+    [Function(nameof(QueueGlobalChangeTracking) + nameof(SeedTable))]
+    public async Task<IActionResult> SeedTable(
+        [HttpTrigger(
+            AuthorizationLevel.Function,
+            "post",
+            Route ="queue/{area}/{id}/{seed}/{tableId}"
+        )] HttpRequest req,
+        string area,
+        string id,
+        bool seed,
+        string tableId,
+        CancellationToken cancellationToken
+    ) => await GetQueueGlobalChangeTrackingResult(req, area, id, seed, cancellationToken, tableId);
+
     private async Task<IActionResult> GetQueueGlobalChangeTrackingResult(
 #pragma warning disable IDE0060 // Remove unused parameter
         HttpRequest req,
@@ -53,7 +67,8 @@ public partial class QueueGlobalChangeTracking(
         string area,
         string id,
         bool seed,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        string tableId = null
         )
     {
 
@@ -84,6 +99,17 @@ public partial class QueueGlobalChangeTracking(
                 schedule: nameof(jobConfig.Manual),
                 seed: seed
             );
+
+        if (tableId is not null)
+        {
+            // Single table: same job settings, only that table is seeded / synced.
+            syncJob = syncJob.WithTable(tableId);
+
+            if (syncJob is null)
+            {
+                return new NotFoundResult();
+            }
+        }
 
         var result = logSchedule with
         {
