@@ -91,6 +91,18 @@ public static class SyncJobConfigExtensions
             StringComparer.OrdinalIgnoreCase
         );
 
+        var sourceQueryTables = job.SourceQueryTables?.ToLookup(
+            key => key.Key,
+            value => value.Value,
+            StringComparer.OrdinalIgnoreCase
+        );
+
+        var seedSourceQueryTables = job.SeedSourceQueryTables?.ToLookup(
+            key => key.Key,
+            value => value.Value,
+            StringComparer.OrdinalIgnoreCase
+        );
+
         return [.. job.Tables.Select(
             sourceTable => new SyncJobTable(
                 sourceTable.Key,
@@ -103,10 +115,25 @@ public static class SyncJobConfigExtensions
                 disableTargetIdentityInsertTables.GetValueOrDefault(sourceTable.Key),
                 disableConstraintCheckTables.GetValueOrDefault(sourceTable.Key),
                 deleteInsteadOfTruncateTables.GetValueOrDefault(sourceTable.Key),
-                reseedTargetIdentityAfterClearTables.GetValueOrDefault(sourceTable.Key)
+                reseedTargetIdentityAfterClearTables.GetValueOrDefault(sourceTable.Key),
+                sourceQueryTables.GetNonBlankValueOrDefault(sourceTable.Key),
+                seedSourceQueryTables.GetNonBlankValueOrDefault(sourceTable.Key)
             )
         )];
     }
+
+    private static string GetNonBlankValueOrDefault(this ILookup<string, string> lookup, string key)
+        => lookup?[key].FirstOrDefault() is { } value && !string.IsNullOrWhiteSpace(value)
+            ? value
+            : null;
+
+    /// <summary>
+    /// Gets the string value for the specified key, returning null if key doesn't exist or value is blank.
+    /// </summary>
+    public static string GetNonBlankValueOrDefault(this Dictionary<string, string> dictionary, string key)
+        => dictionary?.TryGetValue(key, out var value) == true && !string.IsNullOrWhiteSpace(value)
+            ? value
+            : null;
 
     private static bool GetValueOrDefault(this ILookup<string, bool> lookup, string key, bool defaultValue = false)
         => lookup?[key].FirstOrDefault() ?? defaultValue;

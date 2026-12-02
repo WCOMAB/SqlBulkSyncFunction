@@ -713,6 +713,196 @@ public static class SqlStatementExtensions
         return statement.ToString();
     }
 
+    /// <summary>
+    /// Name of the session temp table holding changed source primary keys, available to configured source queries.
+    /// </summary>
+    public const string ChangeSetTableName = "#ChangeSet";
+
+    /// <summary>
+    /// Footer for source-query batches; drops <see cref="ChangeSetTableName"/>.
+    /// </summary>
+    public const string ChangeSetFooter = "DROP TABLE IF EXISTS #ChangeSet;";
+
+    /// <summary>
+    /// Builds the header batch that (re)creates <see cref="ChangeSetTableName"/> with source primary key columns
+    /// (clustered primary key, explicit collation) plus <c>SYS_CHANGE_OPERATION</c>, and populates it according to <paramref name="mode"/>.
+    /// </summary>
+    /// <param name="sourceTableName">Fully qualified source table name.</param>
+    /// <param name="sourcePrimaryKeyColumns">Source primary key columns.</param>
+    /// <param name="mode">How the change set is populated.</param>
+    /// <param name="fromVersion">Change tracking version to read changes from (used by <see cref="ChangeSetMode.Changes"/>).</param>
+    /// <param name="useSnapshotIsolation">When false, <see cref="ChangeSetMode.All"/> reads the source <c>WITH(NOLOCK)</c>.</param>
+    public static string GetChangeSetHeader(
+        string sourceTableName,
+        Column[] sourcePrimaryKeyColumns,
+        ChangeSetMode mode,
+        long fromVersion,
+        bool useSnapshotIsolation
+        )
+    {
+        if (sourcePrimaryKeyColumns == null || sourcePrimaryKeyColumns.Length == 0)
+        {
+            throw new InvalidOperationException($"Missing primary key columns for table {sourceTableName}.");
+        }
+
+        var columnDefinitions = string.Join(
+            ",\r\n    ",
+            sourcePrimaryKeyColumns.Select(
+                column => string.Join(
+                    ' ',
+                    column.QuoteName,
+                    column.Type,
+                    !string.IsNullOrEmpty(column.Collation) ? "COLLATE " + column.Collation : "",
+                    "NOT NULL"
+                    )
+                )
+            );
+
+        var primaryKeyList = string.Join(
+            ", ",
+            sourcePrimaryKeyColumns.Select(column => column.QuoteName)
+            );
+
+        var createStatement = $"""
+            DROP TABLE IF EXISTS #ChangeSet;
+
+            CREATE TABLE #ChangeSet(
+                {columnDefinitions},
+                [SYS_CHANGE_OPERATION] nchar(1) NOT NULL,
+                PRIMARY KEY CLUSTERED ({primaryKeyList})
+            );
+            """;
+
+        var insertStatement = mode switch
+        {
+            ChangeSetMode.Empty => string.Empty,
+            ChangeSetMode.Changes => $"""
+                INSERT INTO #ChangeSet ({primaryKeyList}, [SYS_CHANGE_OPERATION])
+                    SELECT  {string.Join(", ", sourcePrimaryKeyColumns.Select(column => string.Concat("ct.", column.QuoteName)))},
+                            ct.SYS_CHANGE_OPERATION
+                        FROM CHANGETABLE(CHANGES {sourceTableName}, {fromVersion.ToString(CultureInfo.InvariantCulture)}) AS ct
+                        WHERE ct.SYS_CHANGE_OPERATION <> N'D';
+                """,
+            ChangeSetMode.All => $"""
+                INSERT INTO #ChangeSet ({primaryKeyList}, [SYS_CHANGE_OPERATION])
+                    SELECT  {primaryKeyList},
+                            N'I'
+                        FROM {sourceTableName}{(useSnapshotIsolation ? string.Empty : " WITH(NOLOCK)")};
+                """,
+            _ => throw new ArgumentOutOfRangeException(nameof(mode))
+        };
+
+        return string.Concat(createStatement, "\r\n", insertStatement);
+    }
+
+    /// <summary>
+    /// Wraps a configured source query with the <see cref="ChangeSetTableName"/> header and footer.
+    /// </summary>
+    public static string WrapSourceQuery(string header, string sourceQuery)
+        => string.Concat(
+            header,
+            "\r\n\r\n",
+            sourceQuery,
+            "\r\n;\r\n\r\n",
+            ChangeSetFooter
+            );
+
+    /// <summary>
+    /// Incremental (change tracking) source query: change set of inserted/updated keys since target version, then the configured query.
+    /// </summary>
+    public static string GetSourceQueryNewOrUpdatedStatement(this TableSchema tableSchema)
+        => WrapSourceQuery(
+            GetChangeSetHeader(
+                tableSchema.SourceTableName,
+                tableSchema.SourcePrimaryKeyColumns,
+                ChangeSetMode.Changes,
+                tableSchema.TargetVersion.CurrentVersion,
+                useSnapshotIsolation: false
+                ),
+            tableSchema.SourceQuery
+            );
+
+    /// <summary>
+    /// Seed / full-load source query: the configured seed query as-is, or the configured query over a change set of all source keys.
+    /// </summary>
+    public static string GetSourceQuerySelectAllStatement(this TableSchema tableSchema, bool useSnapshotIsolation)
+        => tableSchema.SeedSourceQuery is { } seedSourceQuery
+            ? seedSourceQuery
+            : WrapSourceQuery(
+                GetChangeSetHeader(
+                    tableSchema.SourceTableName,
+                    tableSchema.SourcePrimaryKeyColumns,
+                    ChangeSetMode.All,
+                    -1,
+                    useSnapshotIsolation
+                    ),
+                tableSchema.SourceQuery
+                );
+
+    /// <summary>
+    /// Source-query tables: selects <b>every</b> changed primary key (all operations) so the target delete can remove both
+    /// deleted rows and rows no longer returned by the configured query.
+    /// </summary>
+    public static string GetSourceQueryDeletedSelectStatement(this TableSchema tableSchema)
+    {
+        if (tableSchema.TargetVersion.CurrentVersion < 0)
+        {
+            return tableSchema.GetDeletedAtSourceSelectStatement();
+        }
+
+        var targetPrimaryKeyColumns = tableSchema.Columns.Where(column => column.IsPrimary).ToArray();
+
+        var primarySelect = string.Join(
+            ",\r\n        ",
+            targetPrimaryKeyColumns.Select(
+                targetColumn => string.Concat(
+                    "ct.",
+                    tableSchema.SourcePrimaryKeyColumns
+                        .First(sourceColumn => StringComparer.OrdinalIgnoreCase.Equals(sourceColumn.Name, targetColumn.Name))
+                        .QuoteName,
+                    " AS ",
+                    targetColumn.QuoteName
+                    )
+                )
+            );
+
+        return $"""
+            SELECT  {primarySelect}
+                FROM CHANGETABLE(CHANGES {tableSchema.SourceTableName}, {tableSchema.TargetVersion.CurrentVersion.ToString(CultureInfo.InvariantCulture)}) AS ct
+            """;
+    }
+
+    /// <summary>
+    /// Source-query tables: deletes target rows whose key changed at source but is not part of the new/updated staging set
+    /// (deleted at source, or no longer matched by the configured query).
+    /// </summary>
+    public static string GetSourceQueryDeleteStatement(this TableSchema tableSchema)
+    {
+        var primaryKeyColumns = tableSchema.Columns.Where(column => column.IsPrimary).ToArray();
+
+        var targetJoin = string.Join(
+            " AND\r\n                                ",
+            primaryKeyColumns.Select(column => string.Concat("target.", column.QuoteName, " = source.", column.QuoteName))
+            );
+
+        var newOrUpdatedJoin = string.Join(
+            " AND\r\n                        ",
+            primaryKeyColumns.Select(column => string.Concat("newOrUpdated.", column.QuoteName, " = source.", column.QuoteName))
+            );
+
+        return $"""
+            DELETE FROM target
+            FROM {tableSchema.SyncDeletedTableName} source
+                INNER JOIN {tableSchema.TargetTableName} target ON    {targetJoin}
+            WHERE NOT EXISTS (
+                SELECT 1
+                    FROM {tableSchema.SyncNewOrUpdatedTableName} newOrUpdated
+                    WHERE   {newOrUpdatedJoin}
+                )
+            SELECT @@ROWCOUNT AS [RowCount]
+            """;
+    }
+
     public static string GetSyncTableExistStatement(this TableSchema tableSchema)
         =>  $"""
             DECLARE @True bit = 1,

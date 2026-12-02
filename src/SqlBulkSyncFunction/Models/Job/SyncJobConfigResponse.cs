@@ -12,13 +12,17 @@ namespace SqlBulkSyncFunction.Models.Job;
 /// <param name="DisableConstraintCheck">Whether constraint checking is disabled during merge operations for this table.</param>
 /// <param name="DeleteInsteadOfTruncate">Whether DELETE is used instead of TRUNCATE when clearing target during seed.</param>
 /// <param name="ReseedTargetIdentityAfterClear">Whether DBCC CHECKIDENT runs after clearing the target during seed.</param>
+/// <param name="SourceQuery">Opt-in custom source query; omitted from JSON when not configured.</param>
+/// <param name="SeedSourceQuery">Opt-in custom seed / full-load query; omitted from JSON when not configured.</param>
 public record SyncJobConfigTableDto(
     [property: JsonPropertyName("source")] string Source,
     [property: JsonPropertyName("target")] string Target,
     [property: JsonPropertyName("disableTargetIdentityInsert")] bool DisableTargetIdentityInsert,
     [property: JsonPropertyName("disableConstraintCheck")] bool DisableConstraintCheck,
     [property: JsonPropertyName("deleteInsteadOfTruncate")] bool DeleteInsteadOfTruncate,
-    [property: JsonPropertyName("reseedTargetIdentityAfterClear")] bool ReseedTargetIdentityAfterClear
+    [property: JsonPropertyName("reseedTargetIdentityAfterClear")] bool ReseedTargetIdentityAfterClear,
+    [property: JsonPropertyName("sourceQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string SourceQuery = null,
+    [property: JsonPropertyName("seedSourceQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string SeedSourceQuery = null
 );
 
 /// <summary>
