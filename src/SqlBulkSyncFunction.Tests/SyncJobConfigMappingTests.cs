@@ -213,4 +213,30 @@ public class SyncJobConfigMappingTests
 
         Assert.Equal(Query, deserialized.Tables.Single(table => table.Id == "Test").SourceQuery);
     }
+
+    [Theory]
+    [InlineData("Other")]
+    [InlineData("other")]
+    [InlineData("OTHER")]
+    public void WithTableKeepsOnlyThatTableAndJobSettings(string tableId)
+    {
+        var syncJob = ToSyncJob(Config()) with { Seed = true };
+
+        var single = syncJob.WithTable(tableId);
+
+        Assert.NotNull(single);
+        var table = Assert.Single(single.Tables);
+        Assert.Equal("Other", table.Id);
+        Assert.Equal("source.[Other]", table.Source);
+        Assert.Equal(syncJob with { Tables = single.Tables }, single);
+        Assert.Equal(syncJob.CorrelationId, single.CorrelationId);
+        Assert.True(single.Seed);
+        Assert.Equal(2, syncJob.Tables.Count);
+    }
+
+    [Theory]
+    [InlineData("Nope")]
+    [InlineData("")]
+    public void WithTableReturnsNullForUnknownTable(string tableId)
+        => Assert.Null(ToSyncJob(Config()).WithTable(tableId));
 }

@@ -122,6 +122,20 @@ The function is configured through Azure App Settings / Environment variables, y
 >
 > Configuration from KeyVault replace `__` with `--` i.e. `SyncJobsConfig--Jobs--MySync--Tables--MyTable`
 
+## Queue endpoints
+
+Queue a job manually (Function authorization level):
+
+| Route                                         | Description                                                                                         |
+|-----------------------------------------------|-----------------------------------------------------------------------------------------------------|
+| `POST queue/{area}/{id}`                      | Incremental sync of all tables in the job.                                                          |
+| `POST queue/{area}/{id}/{seed}`               | `true`: seed all tables in the job (clear target, then bulk load). `false`: incremental sync.        |
+| `POST queue/{area}/{id}/{seed}/{tableId}`     | Same, for **one** table only. `tableId` is the table's `Tables` key (case-insensitive). Unknown keys return `404`. |
+
+> Note:
+>
+> A single-table seed (for example `POST queue/SyncTest/ProductionToDevelopment/true/TestQuery`) clears and reloads only that table, with the same rules as a full seed: `DELETE` instead of `TRUNCATE` when other tables reference it. Referencing tables are not reseeded. All other job settings (snapshot isolation, read-only seed source, FullSync) apply as for the whole job.
+
 ## Schedules
 
 | Key                 | Description                                   | Cron expression                       |

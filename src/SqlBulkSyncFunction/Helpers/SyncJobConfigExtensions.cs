@@ -198,6 +198,19 @@ public static class SyncJobConfigExtensions
             ? sourceToken
             : null;
 
+    /// <summary>
+    /// Narrows a sync job to a single table (its <c>Tables</c> key, case-insensitive); all other job settings are kept.
+    /// </summary>
+    /// <returns>The narrowed job, or <c>null</c> when the job has no table with that key.</returns>
+    public static SyncJob WithTable(this SyncJob syncJob, string tableId)
+    {
+        SyncJobTable[] tables = [.. (syncJob.Tables ?? []).Where(table => StringComparer.OrdinalIgnoreCase.Equals(table.Id, tableId))];
+
+        return tables.Length == 0
+            ? null
+            : syncJob with { Tables = tables };
+    }
+
     public static LogSyncJob[] ToLogSyncJobs(this SyncJob[] syncJobs)
         => [.. syncJobs.Select(ToLogSyncJob)];
 
