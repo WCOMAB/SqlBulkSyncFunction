@@ -16,6 +16,10 @@ public record SyncJobConfig
     public Dictionary<string, string> SourceQueryTables { get; init; } = [];
     /// <summary>Optional, per table. Custom seed / full-load source query (no <c>#ChangeSet</c>); requires <see cref="SourceQueryTables"/>.</summary>
     public Dictionary<string, string> SeedSourceQueryTables { get; init; } = [];
+    /// <summary>Optional, per table and trigger key. Tables whose changes re-evaluate rows of a <see cref="SourceQueryTables"/> table; requires <see cref="SourceQueryTables"/>.</summary>
+    public Dictionary<string, Dictionary<string, SyncJobConfigSourceQueryTrigger>> SourceQueryTriggerTables { get; init; } = [];
+    /// <summary>Optional, per table. Query run on the target returning keys to re-evaluate at the source each incremental sync; requires <see cref="SourceQueryTables"/>.</summary>
+    public Dictionary<string, string> SourceQueryTargetCandidateTables { get; init; } = [];
     public int? BatchSize { get; init; }
     public bool UseSnapshotIsolationSeed { get; init; }
     public bool UseApplicationIntentReadOnlySeed { get; init; }

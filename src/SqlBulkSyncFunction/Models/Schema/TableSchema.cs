@@ -104,6 +104,24 @@ public record TableSchema
     /// <summary>Source table primary key columns (used to build <c>#ChangeSet</c>).</summary>
     public Column[] SourcePrimaryKeyColumns { get; }
 
+    /// <summary>Validated trigger tables whose changes re-evaluate rows of this source query table (empty when none).</summary>
+    public SourceQueryTrigger[] SourceQueryTriggers { get; }
+
+    /// <summary>Configured query run on the target returning keys to re-evaluate at the source; <c>null</c> when not configured.</summary>
+    public string TargetCandidateQuery { get; }
+
+    /// <summary>
+    /// When true, incremental syncs use the extended change set (own changes, trigger keys and/or target candidate keys)
+    /// kept on the source session between the new/updated and deleted selects.
+    /// </summary>
+    public bool HasExtendedChangeSet { get; }
+
+    /// <summary>When true, target candidate keys are loaded into <c>#TargetCandidates</c> on the source before the incremental sync.</summary>
+    public bool UseTargetCandidates { get; }
+
+    /// <summary>SQL creating <c>#TargetCandidates</c> on the source session; <c>null</c> unless <see cref="UseTargetCandidates"/>.</summary>
+    public string CreateTargetCandidatesStatement { get; }
+
     /// <summary>
     /// Creates a schema from already loaded metadata; use <see cref="LoadSchema"/> to load from source and target connections.
     /// </summary>
@@ -116,7 +134,8 @@ public record TableSchema
         bool useSnapshotIsolationSeed,
         string[] referencingTables,
         bool useDeleteInsteadOfTruncate,
-        Column[] sourcePrimaryKeyColumns
+        Column[] sourcePrimaryKeyColumns,
+        SourceQueryTrigger[] sourceQueryTriggers = null
         )
     {
         var bufferName = table.Target.Replace("[", "").Replace("]", "");
@@ -147,13 +166,31 @@ public record TableSchema
         CreateNewOrUpdatedSyncTableStatement = this.GetCreateNewOrUpdatedSyncTableStatement();
         CreateDeletedSyncTableStatement = this.GetCreateDeletedSyncTableStatement();
 
+        SourceQueryTriggers = HasSourceQuery ? sourceQueryTriggers ?? [] : [];
+        TargetCandidateQuery = HasSourceQuery ? table.TargetCandidateQuery : null;
+        HasExtendedChangeSet = HasSourceQuery
+            && TargetVersion.CurrentVersion >= 0
+            && (SourceQueryTriggers.Length > 0 || TargetCandidateQuery is not null);
+        UseTargetCandidates = HasExtendedChangeSet && TargetCandidateQuery is not null;
+        CreateTargetCandidatesStatement = UseTargetCandidates
+            ? SqlStatementExtensions.GetCreateTargetCandidatesStatement(SourcePrimaryKeyColumns)
+            : null;
+
         if (HasSourceQuery)
         {
             SourceSelectAllStatement = this.GetSourceQuerySelectAllStatement(useSnapshotIsolationSeed);
-            SourceNewOrUpdatedSelectStatement = TargetVersion.CurrentVersion < 0
-                ? SourceSelectAllStatement
-                : this.GetSourceQueryNewOrUpdatedStatement();
-            SourceDeletedSelectStatement = this.GetSourceQueryDeletedSelectStatement();
+            if (HasExtendedChangeSet)
+            {
+                SourceNewOrUpdatedSelectStatement = this.GetExtendedSourceQueryNewOrUpdatedStatement();
+                SourceDeletedSelectStatement = this.GetExtendedSourceQueryDeletedSelectStatement();
+            }
+            else
+            {
+                SourceNewOrUpdatedSelectStatement = TargetVersion.CurrentVersion < 0
+                    ? SourceSelectAllStatement
+                    : this.GetSourceQueryNewOrUpdatedStatement();
+                SourceDeletedSelectStatement = this.GetSourceQueryDeletedSelectStatement();
+            }
             DeleteStatement = this.GetSourceQueryDeleteStatement();
         }
         else
@@ -185,15 +222,37 @@ public record TableSchema
         int? batchSize,
         bool globalChangeTracking,
         bool useSnapshotIsolationSeed = false,
-        bool useUnixEpochVersion = false
+        bool useUnixEpochVersion = false,
+        bool seed = false
         )
     {
-        if (syncTable.SourceQuery is null && syncTable.SeedSourceQuery is not null)
+        var scope = string.Concat(syncTable.Source, " to ", syncTable.Target);
+
+        if (syncTable.SourceQuery is null)
         {
-            throw new SourceQueryValidationException(
-                string.Concat(syncTable.Source, " to ", syncTable.Target),
-                "SeedSourceQuery is configured but SourceQuery is not; SeedSourceQuery requires SourceQuery."
-                );
+            if (syncTable.SeedSourceQuery is not null)
+            {
+                throw new SourceQueryValidationException(
+                    scope,
+                    "SeedSourceQuery is configured but SourceQuery is not; SeedSourceQuery requires SourceQuery."
+                    );
+            }
+
+            if (syncTable.SourceQueryTriggers is { Length: > 0 })
+            {
+                throw new SourceQueryValidationException(
+                    scope,
+                    "SourceQueryTriggerTables is configured but SourceQuery is not; triggers require SourceQuery."
+                    );
+            }
+
+            if (syncTable.TargetCandidateQuery is not null)
+            {
+                throw new SourceQueryValidationException(
+                    scope,
+                    "SourceQueryTargetCandidateTables is configured but SourceQuery is not; target candidates require SourceQuery."
+                    );
+            }
         }
 
         var sourceColumns = sourceConn.GetColumns(syncTable.Source);
@@ -201,6 +260,27 @@ public record TableSchema
             ? sourceColumns
             : sourceConn.GetSourceQueryColumns(targetConn, syncTable, sourceColumns);
         var targetVersion = targetConn.GetTargetVersion(syncTable.Target);
+
+        // Triggers / target candidates only apply to incremental change tracking syncs (FullSync reads everything).
+        SourceQueryTrigger[] sourceQueryTriggers = null;
+        if (syncTable.SourceQuery is not null && !useUnixEpochVersion)
+        {
+            sourceQueryTriggers = sourceConn.GetSourceQueryTriggers(
+                syncTable,
+                [.. sourceColumns.Where(column => column.IsPrimary)],
+                targetVersion,
+                validateMinValidVersion: !seed
+                );
+
+            if (syncTable.TargetCandidateQuery is not null)
+            {
+                targetConn.ValidateTargetCandidateQuery(
+                    scope,
+                    syncTable.TargetCandidateQuery,
+                    [.. columns.Where(column => column.IsPrimary)]
+                    );
+            }
+        }
         var referencingTables = targetConn.GetReferencingTables(syncTable.Target);
         var useDeleteInsteadOfTruncate = syncTable.DeleteInsteadOfTruncate || referencingTables.Length > 0;
         var sourceVersion = useUnixEpochVersion
@@ -215,7 +295,8 @@ public record TableSchema
             useSnapshotIsolationSeed,
             referencingTables,
             useDeleteInsteadOfTruncate,
-            [.. sourceColumns.Where(column => column.IsPrimary)]
+            [.. sourceColumns.Where(column => column.IsPrimary)],
+            sourceQueryTriggers
             );
     }
 }

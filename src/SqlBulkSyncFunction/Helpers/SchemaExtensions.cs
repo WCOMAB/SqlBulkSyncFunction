@@ -443,7 +443,14 @@ public static class SchemaExtensions
     /// When <paramref name="header"/> is set it is executed first in its own batch (creating an empty <c>#ChangeSet</c> on the session),
     /// so the query can be described with <see cref="CommandBehavior.SchemaOnly"/>; the temp table is dropped afterwards (best effort).
     /// </summary>
-    private static string[] GetSourceQueryResultColumnNames(this SqlConnection conn, string header, string query, string scope, string queryLabel)
+    private static string[] GetSourceQueryResultColumnNames(
+        this SqlConnection conn,
+        string header,
+        string query,
+        string scope,
+        string queryLabel,
+        string footer = SqlStatementExtensions.ChangeSetFooter
+        )
     {
         string[] names;
         try
@@ -477,7 +484,7 @@ public static class SchemaExtensions
             {
                 try
                 {
-                    _ = conn.Execute(sql: SqlStatementExtensions.ChangeSetFooter, commandTimeout: 180);
+                    _ = conn.Execute(sql: footer, commandTimeout: 180);
                 }
                 catch
                 {
@@ -487,6 +494,180 @@ public static class SchemaExtensions
         }
 
         return ValidateResultColumnNames(names, scope, queryLabel);
+    }
+
+    /// <summary>
+    /// Validates and resolves configured trigger tables for a source query table: table resolved, not the synced table,
+    /// change tracked with a primary key, change tracking retention covers the target version (unless seeding),
+    /// and the mapping query compiles and returns the synced table's source primary key columns.
+    /// </summary>
+    /// <param name="sourceConn">Source connection.</param>
+    /// <param name="syncTable">Table config with <see cref="SyncJobTable.SourceQuery"/> set.</param>
+    /// <param name="sourcePrimaryKeyColumns">Synced table source primary key columns.</param>
+    /// <param name="targetVersion">Persisted target version (change tracking watermark).</param>
+    /// <param name="validateMinValidVersion">When true, fails if trigger change tracking retention no longer covers <paramref name="targetVersion"/>.</param>
+    /// <returns>Validated triggers (empty when none configured).</returns>
+    public static SourceQueryTrigger[] GetSourceQueryTriggers(
+        this SqlConnection sourceConn,
+        SyncJobTable syncTable,
+        Column[] sourcePrimaryKeyColumns,
+        TableVersion targetVersion,
+        bool validateMinValidVersion
+        )
+    {
+        if (syncTable.SourceQueryTriggers is not { Length: > 0 } configuredTriggers)
+        {
+            return [];
+        }
+
+        var scope = string.Concat(syncTable.Source, " to ", syncTable.Target);
+
+        return [.. configuredTriggers.Select(
+            configuredTrigger =>
+            {
+                var label = string.Concat("SourceQueryTriggerTables ", configuredTrigger.Id);
+
+                if (string.IsNullOrWhiteSpace(configuredTrigger.Source))
+                {
+                    throw new SourceQueryValidationException(
+                        scope,
+                        $"{label}: Table is not configured and '{configuredTrigger.Id}' is not a key in Tables."
+                        );
+                }
+
+                if (string.IsNullOrWhiteSpace(configuredTrigger.Query))
+                {
+                    throw new SourceQueryValidationException(scope, $"{label}: Query is not configured.");
+                }
+
+                var info = sourceConn.QuerySingle<TriggerTableInfo>(
+                    commandTimeout: 180,
+                    param: new { TableName = configuredTrigger.Source, SyncTableName = syncTable.Source },
+                    sql:
+                    """
+                    SELECT  CAST(CASE WHEN OBJECT_ID(@TableName) IS NULL THEN 0 ELSE 1 END AS bit)                  AS TableExists,
+                            CAST(CASE WHEN OBJECT_ID(@TableName) = OBJECT_ID(@SyncTableName) THEN 1 ELSE 0 END AS bit)  AS IsSyncTable,
+                            CAST(CASE WHEN EXISTS (
+                                    SELECT 1
+                                        FROM sys.change_tracking_tables AS ctt
+                                        WHERE ctt.object_id = OBJECT_ID(@TableName)
+                                ) THEN 1 ELSE 0 END AS bit)                                                             AS IsChangeTracked,
+                            CHANGE_TRACKING_MIN_VALID_VERSION(OBJECT_ID(@TableName))                                    AS MinValidVersion
+                    """
+                    );
+
+                if (!info.TableExists)
+                {
+                    throw new SourceQueryValidationException(scope, $"{label}: table {configuredTrigger.Source} not found.");
+                }
+
+                if (info.IsSyncTable)
+                {
+                    throw new SourceQueryValidationException(scope, $"{label}: table {configuredTrigger.Source} is the synced table itself.");
+                }
+
+                if (!info.IsChangeTracked)
+                {
+                    throw new SourceQueryValidationException(scope, $"{label}: change tracking is not enabled on {configuredTrigger.Source}.");
+                }
+
+                if (
+                    validateMinValidVersion &&
+                    targetVersion.CurrentVersion >= 0 &&
+                    info.MinValidVersion is { } minValidVersion &&
+                    minValidVersion > targetVersion.CurrentVersion
+                    )
+                {
+                    throw new SourceQueryValidationException(
+                        scope,
+                        $"{label}: change tracking retention on {configuredTrigger.Source} (min valid version {minValidVersion}) no longer covers target version {targetVersion.CurrentVersion}; re-seed the table."
+                        );
+                }
+
+                var triggerPrimaryKeyColumns = sourceConn
+                    .GetColumns(configuredTrigger.Source)
+                    .Where(column => column.IsPrimary)
+                    .ToArray();
+
+                if (triggerPrimaryKeyColumns.Length == 0)
+                {
+                    throw new SourceQueryValidationException(scope, $"{label}: table {configuredTrigger.Source} has no primary key columns.");
+                }
+
+                var trigger = new SourceQueryTrigger(
+                    configuredTrigger.Id,
+                    configuredTrigger.Source,
+                    configuredTrigger.Query,
+                    triggerPrimaryKeyColumns
+                    );
+
+                var names = sourceConn.GetSourceQueryResultColumnNames(
+                    string.Concat(
+                        SqlStatementExtensions.GetChangeSetHeader(
+                            syncTable.Source,
+                            sourcePrimaryKeyColumns,
+                            ChangeSetMode.Empty,
+                            -1,
+                            useSnapshotIsolation: true
+                            ),
+                        "\r\n\r\n",
+                        SqlStatementExtensions.GetTriggerChangeSetCreateStatement(trigger)
+                        ),
+                    configuredTrigger.Query,
+                    scope,
+                    label,
+                    SqlStatementExtensions.TriggerValidationFooter
+                    );
+
+                _ = EnsureContainsPrimaryKeyColumns(names, sourcePrimaryKeyColumns, scope, label);
+
+                return trigger;
+            }
+            )];
+    }
+
+    /// <summary>
+    /// Validates a target candidate query against the target database: compiles and returns the target primary key columns.
+    /// </summary>
+    public static void ValidateTargetCandidateQuery(
+        this SqlConnection targetConn,
+        string scope,
+        string targetCandidateQuery,
+        Column[] targetPrimaryKeyColumns
+        )
+    {
+        const string label = "SourceQueryTargetCandidateTables";
+        var names = targetConn.GetSourceQueryResultColumnNames(null, targetCandidateQuery, scope, label);
+        _ = EnsureContainsPrimaryKeyColumns(names, targetPrimaryKeyColumns, scope, label);
+    }
+
+    /// <summary>
+    /// Ensures query output column names include every primary key column (case-insensitive); extra columns are allowed.
+    /// </summary>
+    public static string[] EnsureContainsPrimaryKeyColumns(string[] names, Column[] primaryKeyColumns, string scope, string queryLabel)
+    {
+        var missing = primaryKeyColumns
+            .Where(column => !names.Contains(column.Name, StringComparer.OrdinalIgnoreCase))
+            .Select(column => column.Name)
+            .ToArray();
+
+        if (missing.Length != 0)
+        {
+            throw new SourceQueryValidationException(
+                scope,
+                $"{queryLabel}: query must return the primary key columns, missing: {string.Join(", ", missing)}."
+                );
+        }
+
+        return names;
+    }
+
+    internal sealed record TriggerTableInfo
+    {
+        public bool TableExists { get; init; }
+        public bool IsSyncTable { get; init; }
+        public bool IsChangeTracked { get; init; }
+        public long? MinValidVersion { get; init; }
     }
 
     /// <summary>
