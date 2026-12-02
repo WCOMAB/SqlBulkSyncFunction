@@ -79,23 +79,39 @@ public partial class ProcessSyncJobService(
 
             LogFetchingTableSchemas(schedule, id, area);
             var schemaStopWatch = Stopwatch.StartNew();
+            var exceptions = new List<Exception>();
             var tableSchemas = (
                     syncJob.Tables ?? []
                 )
                 .Select(
-                    table => TableSchema.LoadSchema(
-                        sourceConn,
-                        targetConn,
-                        table,
-                        syncJob.BatchSize,
-                        globalChangeTracking,
-                        useSnapshotIsolation,
-                        useUnixEpochVersion
-                        )
-                ).ToArray();
+                    table =>
+                    {
+                        try
+                        {
+                            return TableSchema.LoadSchema(
+                                sourceConn,
+                                targetConn,
+                                table,
+                                syncJob.BatchSize,
+                                globalChangeTracking,
+                                useSnapshotIsolation,
+                                useUnixEpochVersion
+                                );
+                        }
+                        catch (SourceQueryValidationException ex)
+                        {
+                            // Opt-in source query failed validation: skip only this table (before any data is touched);
+                            // other tables still sync and the job fails at the end. Other schema errors propagate as before.
+                            LogSyncException(ex, schedule, id, area, ex.TableScope, TimeSpan.Zero, ex.Message);
+                            exceptions.Add(ex);
+                            return null;
+                        }
+                    }
+                )
+                .Where(tableSchema => tableSchema is not null)
+                .ToArray();
             schemaStopWatch.Stop();
             LogFoundTablesDuration(schedule, id, area, tableSchemas.Length, schemaStopWatch.Elapsed);
-            var exceptions = new List<Exception>();
             Array.ForEach(
                 tableSchemas,
                 tableSchema =>

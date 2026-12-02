@@ -104,7 +104,10 @@ public record TableSchema
     /// <summary>Source table primary key columns (used to build <c>#ChangeSet</c>).</summary>
     public Column[] SourcePrimaryKeyColumns { get; }
 
-    private TableSchema(
+    /// <summary>
+    /// Creates a schema from already loaded metadata; use <see cref="LoadSchema"/> to load from source and target connections.
+    /// </summary>
+    public TableSchema(
         SyncJobTable table,
         Column[] columns,
         TableVersion sourceVersion,
@@ -132,7 +135,7 @@ public record TableSchema
         UseDeleteInsteadOfTruncate = useDeleteInsteadOfTruncate;
         ReseedTargetIdentityAfterClear = table.ReseedTargetIdentityAfterClear;
         SourceQuery = table.SourceQuery;
-        SeedSourceQuery = table.SourceQuery is null ? null : table.SeedSourceQuery;
+        SeedSourceQuery = table.SeedSourceQuery;
         HasSourceQuery = SourceQuery is not null;
         SourcePrimaryKeyColumns = sourcePrimaryKeyColumns;
         SyncNewOrUpdatedTableName = FormattableString.Invariant($"sync.[{bufferName}_{DateTime.UtcNow:yyyyMMdd}_{targetVersion.CurrentVersion:00000000}_NewOrUpdated]");
@@ -187,8 +190,9 @@ public record TableSchema
     {
         if (syncTable.SourceQuery is null && syncTable.SeedSourceQuery is not null)
         {
-            throw new InvalidOperationException(
-                $"{syncTable.Source} to {syncTable.Target}: SeedSourceQuery is configured but SourceQuery is not; SeedSourceQuery requires SourceQuery."
+            throw new SourceQueryValidationException(
+                string.Concat(syncTable.Source, " to ", syncTable.Target),
+                "SeedSourceQuery is configured but SourceQuery is not; SeedSourceQuery requires SourceQuery."
                 );
         }
 

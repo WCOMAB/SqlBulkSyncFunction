@@ -2,11 +2,12 @@
 
 Azure Function version of [WCOMAB/SqlBulkSync](https://github.com/WCOMAB/SqlBulkSync) tool, a lightweight, performant non-intrusive SQL Server data sync service.
 
-It doesn’t use any triggers or events, but instead uses the change tracking features available from SQL Server 2008 and up.
+It doesn’t use any triggers or events, but instead uses SQL Server change tracking. Supported databases are SQL Server 2022 (16.x) or newer, Azure SQL Database and Azure SQL Managed Instance.
 The service was developed primary for syncing on premise SQL server data to Azure in an efficient way, where only the changes are transferred. But it will also work just fine between on-premise/cloud instances too.
 
 ## Prerequisites
 
+- SQL Server 2022 (16.x) or newer, Azure SQL Database, or Azure SQL Managed Instance (source and target). Older SQL Server versions are not supported.
 - .NET 10 SDK - https://dotnet.microsoft.com/en-us/download
 - Azure Functions Core Tools version 4.0, or a later version - https://docs.microsoft.com/en-us/azure/azure-functions/functions-run-local#v2
 - Azure CLI version 2.50, or a later version - https://docs.microsoft.com/en-us/cli/azure/install-azure-cli
@@ -68,17 +69,26 @@ The function is configured through Azure App Settings / Environment variables, y
 > **SourceQueryTables**: Omit to keep the default table sync, which copies all source columns. When set for a table, every source read for that table goes through your query, wrapped in a generated header and footer:
 >
 > 1. **Header**: creates the temp table `#ChangeSet` with the source primary key columns (same type and collation, clustered primary key) plus `SYS_CHANGE_OPERATION` (`I`/`U`). For incremental change-tracking sync, it holds the keys of rows inserted or updated since the last synced version (deletes excluded). For seed, the first sync and FullSync, it holds all source keys (`SYS_CHANGE_OPERATION` = `I`).
-> 2. **Your query**: a single `SELECT` statement (CTEs allowed, no `GO` and no extra result sets) that should be driven by `#ChangeSet`, so only changed rows are read. It can join other tables and filter rows with `WHERE`.
+> 2. **Your query**: should be driven by `#ChangeSet`, so only changed rows are read. It can join other tables and filter rows with `WHERE`.
 > 3. **Footer**: drops `#ChangeSet`.
 >
 > Query rules:
 >
-> - Output column names map **by name** (case-insensitive) to target table columns. Use `AS` to rename. Every output column must exist on the target. Target columns that are not returned must be nullable or have a default.
+> - **One `SELECT` statement** that returns one result set. CTEs, subqueries, `UNION`, `CROSS`/`OUTER APPLY`, window functions, aggregates, views and table-valued functions are fine. Multiple statements, `EXEC` or dynamic SQL, and `GO` are not supported.
+> - **Calculated and literal columns are allowed**, for example `1 AS [Version]` or `CONCAT(t.[First], ' ', t.[Last]) AS [Name]`. Every expression needs an alias, and names must be unique.
+> - Output column names map **by name** (case-insensitive) to target table columns. Use `AS` to rename. Every output column must exist on the target.
+> - Column types and nullability come from the **target** table. Values are converted by bulk copy when written, so an incompatible value (for example text into an `int`) fails at runtime. `CAST` expressions to the target column type.
 > - The query must return all primary key columns. The source and target primary keys must have the same column names.
-> - The query is validated (compiled, not executed) and its columns are resolved **before** any data is touched, so an invalid query fails the run without clearing the target.
+> - The query must return every target column that is `NOT NULL` without a default. Identity, computed, `rowversion` and generated-always columns are exempt.
+>
+> Validation:
+>
+> - The query is compiled (not executed) and its columns are checked against the target on **every** sync, before any data is touched. This mirrors the default path, which also re-reads the table schema on every run. An invalid query never clears the target.
+> - A query that fails validation skips **only that table**. The other tables in the job still sync, and the job is reported as failed.
 >
 > Sync behavior:
 >
+> - **Locking**: the header's all-keys read honors `UseSnapshotIsolationSeed` / `FullSync__UseSnapshotIsolation` (otherwise `WITH(NOLOCK)`). Your query runs at the connection's isolation level: `READ COMMITTED` by default, or `SNAPSHOT` inside a seed or FullSync snapshot transaction. Add `WITH(NOLOCK)` hints in your query if you want the default path's non-blocking reads.
 > - **Deletes**: on incremental sync, target rows whose key changed at source are deleted when the key is not returned by your query. That covers both rows deleted at source and rows your `WHERE`/`JOIN` now filters out. All other returned rows are merged.
 > - **Not tracked**: change tracking only covers the configured source table, so a change in a **joined** table alone doesn't re-sync the base row. Schedule a periodic seed, or use FullSync, if that matters.
 > - **Re-seed after changing the query**: changing the query only affects rows that change afterwards.
@@ -116,6 +126,16 @@ HTTP routes (Function authorization level):
 ## Development resources
 
 To quicker get started testing the function locally example configuration and database schema provided below
+
+### Unit tests
+
+Tests use xUnit v3 on Microsoft Testing Platform (enabled in `global.json`) and are run by the `Test` task in `cake.cs`.
+
+```bash
+dotnet test --solution src/SqlBulkSyncFunction.slnx
+```
+
+`Snapshots/DefaultPath.verified.txt` contains the SQL generated for tables without `SourceQueryTables`. It was produced on the code from before the feature, and the test fails if that SQL changes.
 
 ### Example local.settings.json
 
