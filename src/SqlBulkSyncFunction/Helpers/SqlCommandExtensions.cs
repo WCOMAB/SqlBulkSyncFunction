@@ -462,7 +462,8 @@ public static class SqlCommandExtensions
                 tableSchemaColumn.Name
             );
 
-            if (tableSchemaColumn.IsPrimary && tableSchemaColumn.IsIdentity)
+            // Custom source query output order is not guaranteed; an incorrect order hint fails the bulk load.
+            if (!tableSchema.HasSourceQuery && tableSchemaColumn.IsPrimary && tableSchemaColumn.IsIdentity)
             {
                 _ = bcp.ColumnOrderHints.Add(tableSchemaColumn.Name, SortOrder.Ascending);
             }

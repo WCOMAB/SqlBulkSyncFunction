@@ -10,6 +10,8 @@ namespace SqlBulkSyncFunction.Models.Job;
 /// <param name="DisableConstraintCheck">Whether to disable constraint checking on target table during merge operations.</param>
 /// <param name="DeleteInsteadOfTruncate">Whether to use DELETE instead of TRUNCATE when clearing target during seed.</param>
 /// <param name="ReseedTargetIdentityAfterClear">Whether to run DBCC CHECKIDENT after clearing the target during seed.</param>
+/// <param name="SourceQuery">Optional opt-in custom source query reading from <c>#ChangeSet</c>; <c>null</c> keeps the default table sync.</param>
+/// <param name="SeedSourceQuery">Optional custom seed / full-load query (no <c>#ChangeSet</c>); only used together with <paramref name="SourceQuery"/>.</param>
 public record SyncJobTable(
     string Id,
     string Source,
@@ -17,5 +19,7 @@ public record SyncJobTable(
     bool DisableTargetIdentityInsert,
     bool DisableConstraintCheck,
     bool DeleteInsteadOfTruncate,
-    bool ReseedTargetIdentityAfterClear
+    bool ReseedTargetIdentityAfterClear,
+    string SourceQuery = null,
+    string SeedSourceQuery = null
     );

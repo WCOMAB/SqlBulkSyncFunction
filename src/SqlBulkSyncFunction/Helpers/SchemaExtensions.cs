@@ -3,6 +3,7 @@ using System.Data;
 using System.Linq;
 using Dapper;
 using Microsoft.Data.SqlClient;
+using SqlBulkSyncFunction.Models.Job;
 using SqlBulkSyncFunction.Models.Schema;
 
 namespace SqlBulkSyncFunction.Helpers;
@@ -275,6 +276,246 @@ public static class SchemaExtensions
                         tp.name         <> 'timestamp'
                 """
             )];
+
+    /// <summary>
+    /// Validates a configured source query (and optional seed query) against the source database and resolves the
+    /// effective sync columns: target columns (target metadata, target order) whose names are returned by the query.
+    /// Runs before any data is touched so an invalid query fails fast (seed would otherwise clear the target first).
+    /// </summary>
+    /// <param name="sourceConn">Source connection.</param>
+    /// <param name="targetConn">Target connection.</param>
+    /// <param name="syncTable">Table config with <see cref="SyncJobTable.SourceQuery"/> set.</param>
+    /// <param name="sourceColumns">Source table columns (used for primary key / <c>#ChangeSet</c>).</param>
+    /// <returns>Effective columns for sync statements.</returns>
+    public static Column[] GetSourceQueryColumns(
+        this SqlConnection sourceConn,
+        SqlConnection targetConn,
+        SyncJobTable syncTable,
+        Column[] sourceColumns
+        )
+    {
+        var scope = string.Concat(syncTable.Source, " to ", syncTable.Target);
+
+        var sourcePrimaryKeyColumns = sourceColumns.Where(column => column.IsPrimary).ToArray();
+        if (sourcePrimaryKeyColumns.Length == 0)
+        {
+            throw new SourceQueryValidationException(scope, $"source table {syncTable.Source} has no primary key columns.");
+        }
+
+        var targetColumns = targetConn.GetColumns(syncTable.Target);
+        var targetPrimaryKeyColumns = targetColumns.Where(column => column.IsPrimary).ToArray();
+
+        if (
+            targetPrimaryKeyColumns.Length != sourcePrimaryKeyColumns.Length ||
+            !sourcePrimaryKeyColumns.All(
+                sourceColumn => targetPrimaryKeyColumns.Any(
+                    targetColumn => StringComparer.OrdinalIgnoreCase.Equals(sourceColumn.Name, targetColumn.Name)
+                    )
+                )
+            )
+        {
+            throw new SourceQueryValidationException(
+                scope,
+                $"source primary key ({string.Join(", ", sourcePrimaryKeyColumns.Select(column => column.Name))}) must match target primary key ({string.Join(", ", targetPrimaryKeyColumns.Select(column => column.Name))}) by column name."
+                );
+        }
+
+        var queryColumnNames = sourceConn.GetSourceQueryResultColumnNames(
+            SqlStatementExtensions.GetChangeSetHeader(
+                syncTable.Source,
+                sourcePrimaryKeyColumns,
+                ChangeSetMode.Empty,
+                -1,
+                useSnapshotIsolation: true
+                ),
+            syncTable.SourceQuery,
+            scope,
+            "SourceQuery"
+            );
+
+        if (syncTable.SeedSourceQuery is { } seedSourceQuery)
+        {
+            var seedQueryColumnNames = sourceConn.GetSourceQueryResultColumnNames(
+                null,
+                seedSourceQuery,
+                scope,
+                "SeedSourceQuery"
+                );
+            if (!seedQueryColumnNames.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(queryColumnNames))
+            {
+                throw new SourceQueryValidationException(
+                    scope,
+                    $"SeedSourceQuery columns ({string.Join(", ", seedQueryColumnNames)}) must match SourceQuery columns ({string.Join(", ", queryColumnNames)})."
+                    );
+            }
+        }
+
+        return ResolveSourceQueryColumns(
+            scope,
+            syncTable.Target,
+            queryColumnNames,
+            targetColumns,
+            targetConn.GetRequiredTargetColumnNames(syncTable.Target)
+            );
+    }
+
+    /// <summary>
+    /// Maps query output column names onto target columns (target metadata, target order) and validates that
+    /// every output column exists on the target, all primary key columns are returned, and every target column
+    /// that requires a value (NOT NULL without default, not identity / computed / rowversion / generated) is returned.
+    /// </summary>
+    /// <param name="scope">Table scope label for errors.</param>
+    /// <param name="targetTableName">Target table name for errors.</param>
+    /// <param name="queryColumnNames">Query output column names.</param>
+    /// <param name="targetColumns">Target table columns (see <see cref="GetColumns"/>).</param>
+    /// <param name="requiredTargetColumnNames">Target columns that must be provided on insert.</param>
+    /// <returns>Effective columns for sync statements.</returns>
+    public static Column[] ResolveSourceQueryColumns(
+        string scope,
+        string targetTableName,
+        string[] queryColumnNames,
+        Column[] targetColumns,
+        string[] requiredTargetColumnNames
+        )
+    {
+        var unknownColumns = queryColumnNames
+            .Where(name => !targetColumns.Any(column => StringComparer.OrdinalIgnoreCase.Equals(column.Name, name)))
+            .ToArray();
+        if (unknownColumns.Length != 0)
+        {
+            throw new SourceQueryValidationException(
+                scope,
+                $"query columns not found on target {targetTableName} (or computed / timestamp): {string.Join(", ", unknownColumns)}."
+                );
+        }
+
+        var missingPrimaryKeyColumns = targetColumns
+            .Where(column => column.IsPrimary && !queryColumnNames.Contains(column.Name, StringComparer.OrdinalIgnoreCase))
+            .Select(column => column.Name)
+            .ToArray();
+        if (missingPrimaryKeyColumns.Length != 0)
+        {
+            throw new SourceQueryValidationException(
+                scope,
+                $"query must return all primary key columns, missing: {string.Join(", ", missingPrimaryKeyColumns)}."
+                );
+        }
+
+        var missingRequiredColumns = requiredTargetColumnNames
+            .Where(name => !queryColumnNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+            .ToArray();
+        if (missingRequiredColumns.Length != 0)
+        {
+            throw new SourceQueryValidationException(
+                scope,
+                $"query must return target columns that are NOT NULL without a default, missing: {string.Join(", ", missingRequiredColumns)}."
+                );
+        }
+
+        return [.. targetColumns.Where(column => queryColumnNames.Contains(column.Name, StringComparer.OrdinalIgnoreCase))];
+    }
+
+    /// <summary>
+    /// Returns target column names that must be supplied on insert: NOT NULL, no default, and not identity, computed,
+    /// rowversion or generated always.
+    /// </summary>
+    private static string[] GetRequiredTargetColumnNames(this SqlConnection targetConn, string tableName)
+        => [.. targetConn.Query<string>(
+            commandTimeout: 180,
+            param: new { TableName = tableName },
+            sql:
+            """
+            SELECT  c.name
+                FROM sys.columns c
+                    INNER JOIN sys.types tp ON c.user_type_id = tp.user_type_id
+                WHERE   c.object_id             = OBJECT_ID(@TableName) AND
+                        c.is_nullable           = 0 AND
+                        c.default_object_id     = 0 AND
+                        c.is_identity           = 0 AND
+                        c.is_computed           = 0 AND
+                        c.generated_always_type = 0 AND
+                        tp.name                 <> 'timestamp'
+            """
+        )];
+
+    /// <summary>
+    /// Compiles (does not execute) a source query and returns its result column names, validating they are named and unique.
+    /// When <paramref name="header"/> is set it is executed first in its own batch (creating an empty <c>#ChangeSet</c> on the session),
+    /// so the query can be described with <see cref="CommandBehavior.SchemaOnly"/>; the temp table is dropped afterwards (best effort).
+    /// </summary>
+    private static string[] GetSourceQueryResultColumnNames(this SqlConnection conn, string header, string query, string scope, string queryLabel)
+    {
+        string[] names;
+        try
+        {
+            if (header is not null)
+            {
+                _ = conn.Execute(sql: header, commandTimeout: 180);
+            }
+
+            using var cmd = new SqlCommand
+            {
+                Connection = conn,
+                CommandType = CommandType.Text,
+                CommandText = query,
+                CommandTimeout = 5000
+            };
+
+            using var reader = cmd.ExecuteReader(CommandBehavior.SchemaOnly);
+            names = [.. reader
+                .GetColumnSchema()
+                .Where(column => column.IsHidden != true)
+                .Select(column => column.ColumnName)];
+        }
+        catch (SqlException ex)
+        {
+            throw new SourceQueryValidationException(scope, $"{queryLabel} validation failed: {ex.Message}", ex);
+        }
+        finally
+        {
+            if (header is not null)
+            {
+                try
+                {
+                    _ = conn.Execute(sql: SqlStatementExtensions.ChangeSetFooter, commandTimeout: 180);
+                }
+                catch
+                {
+                    // Best effort: must not mask the original error; the next header and connection reset drop #ChangeSet anyway.
+                }
+            }
+        }
+
+        return ValidateResultColumnNames(names, scope, queryLabel);
+    }
+
+    /// <summary>
+    /// Validates query output column names: at least one, all named, no duplicates (case-insensitive).
+    /// </summary>
+    public static string[] ValidateResultColumnNames(string[] names, string scope, string queryLabel)
+    {
+        if (names.Length == 0)
+        {
+            throw new SourceQueryValidationException(scope, $"{queryLabel} returns no columns.");
+        }
+
+        if (names.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new SourceQueryValidationException(scope, $"{queryLabel}: all query columns must be named (use AS for expressions).");
+        }
+
+        var duplicates = names
+            .GroupBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToArray();
+        if (duplicates.Length != 0)
+        {
+            throw new SourceQueryValidationException(scope, $"{queryLabel}: duplicate query column names: {string.Join(", ", duplicates)}.");
+        }
+
+        return names;
+    }
 
     /// <summary>
     /// Returns fully qualified table names that have foreign keys referencing the specified table.

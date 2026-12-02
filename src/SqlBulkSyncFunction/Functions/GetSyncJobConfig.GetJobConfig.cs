@@ -36,7 +36,9 @@ public partial class GetSyncJobConfig
                         DisableTargetIdentityInsert: jobConfig.DisableTargetIdentityInsertTables.GetValueOrDefault(value.Key),
                         DisableConstraintCheck: jobConfig.DisableConstraintCheckTables.GetValueOrDefault(value.Key),
                         DeleteInsteadOfTruncate: jobConfig.DeleteInsteadOfTruncateTables.GetValueOrDefault(value.Key),
-                        ReseedTargetIdentityAfterClear: jobConfig.ReseedTargetIdentityAfterClearTables.GetValueOrDefault(value.Key)
+                        ReseedTargetIdentityAfterClear: jobConfig.ReseedTargetIdentityAfterClearTables.GetValueOrDefault(value.Key),
+                        SourceQuery: jobConfig.SourceQueryTables.GetNonBlankValueOrDefault(value.Key),
+                        SeedSourceQuery: jobConfig.SeedSourceQueryTables.GetNonBlankValueOrDefault(value.Key)
                     )
                 ) ?? [];
             return new OkObjectResult(

@@ -112,6 +112,17 @@ Task("NuGet-Login")
                 NoRestore = true,
                 MSBuildSettings = data.MSBuildSettings
             }))
+.Then("Test")
+    .Does<BuildData>(
+        static (context, data) => context.DotNetTest(
+            data.ProjectRoot.CombineWithFilePath("SqlBulkSyncFunction.slnx").FullPath,
+            new DotNetTestSettings
+            {
+                PathType = DotNetTestPathType.Solution,
+                Configuration = "Release",
+                NoBuild = true,
+                NoRestore = true
+            }))
 .Then("Pack")
     .Does<BuildData>(
         static (context, data) => context.DotNetPack(

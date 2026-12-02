@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using Microsoft.Data.SqlClient;
 using SqlBulkSyncFunction.Helpers;
 using SqlBulkSyncFunction.Models.Job;
@@ -91,7 +92,22 @@ public record TableSchema
     /// <summary>Tables with foreign keys referencing the target (used for seed clear).</summary>
     public string[] ReferencingTables { get; }
 
-    private TableSchema(
+    /// <summary>When true, the table is synced through a configured custom source query (<see cref="SourceQuery"/>).</summary>
+    public bool HasSourceQuery { get; }
+
+    /// <summary>Configured custom source query reading from <c>#ChangeSet</c>; <c>null</c> for default table sync.</summary>
+    public string SourceQuery { get; }
+
+    /// <summary>Optional configured seed / full-load query (no <c>#ChangeSet</c>); only set when <see cref="HasSourceQuery"/>.</summary>
+    public string SeedSourceQuery { get; }
+
+    /// <summary>Source table primary key columns (used to build <c>#ChangeSet</c>).</summary>
+    public Column[] SourcePrimaryKeyColumns { get; }
+
+    /// <summary>
+    /// Creates a schema from already loaded metadata; use <see cref="LoadSchema"/> to load from source and target connections.
+    /// </summary>
+    public TableSchema(
         SyncJobTable table,
         Column[] columns,
         TableVersion sourceVersion,
@@ -99,7 +115,8 @@ public record TableSchema
         int? batchSize,
         bool useSnapshotIsolationSeed,
         string[] referencingTables,
-        bool useDeleteInsteadOfTruncate
+        bool useDeleteInsteadOfTruncate,
+        Column[] sourcePrimaryKeyColumns
         )
     {
         var bufferName = table.Target.Replace("[", "").Replace("]", "");
@@ -117,6 +134,10 @@ public record TableSchema
         ReferencingTables = referencingTables;
         UseDeleteInsteadOfTruncate = useDeleteInsteadOfTruncate;
         ReseedTargetIdentityAfterClear = table.ReseedTargetIdentityAfterClear;
+        SourceQuery = table.SourceQuery;
+        SeedSourceQuery = table.SeedSourceQuery;
+        HasSourceQuery = SourceQuery is not null;
+        SourcePrimaryKeyColumns = sourcePrimaryKeyColumns;
         SyncNewOrUpdatedTableName = FormattableString.Invariant($"sync.[{bufferName}_{DateTime.UtcNow:yyyyMMdd}_{targetVersion.CurrentVersion:00000000}_NewOrUpdated]");
         SyncDeletedTableName = FormattableString.Invariant($"sync.[{bufferName}_{DateTime.UtcNow:yyyyMMdd}_{targetVersion.CurrentVersion:00000000}_DeletedTable]");
         Columns = columns;
@@ -126,12 +147,25 @@ public record TableSchema
         CreateNewOrUpdatedSyncTableStatement = this.GetCreateNewOrUpdatedSyncTableStatement();
         CreateDeletedSyncTableStatement = this.GetCreateDeletedSyncTableStatement();
 
-        SourceNewOrUpdatedSelectStatement = this.GetNewOrUpdatedAtSourceSelectStatement();
-        SourceSelectAllStatement = this.GetSourceSelectAllStatement();
-        SourceDeletedSelectStatement = this.GetDeletedAtSourceSelectStatement();
+        if (HasSourceQuery)
+        {
+            SourceSelectAllStatement = this.GetSourceQuerySelectAllStatement(useSnapshotIsolationSeed);
+            SourceNewOrUpdatedSelectStatement = TargetVersion.CurrentVersion < 0
+                ? SourceSelectAllStatement
+                : this.GetSourceQueryNewOrUpdatedStatement();
+            SourceDeletedSelectStatement = this.GetSourceQueryDeletedSelectStatement();
+            DeleteStatement = this.GetSourceQueryDeleteStatement();
+        }
+        else
+        {
+            SourceNewOrUpdatedSelectStatement = this.GetNewOrUpdatedAtSourceSelectStatement();
+            SourceSelectAllStatement = this.GetSourceSelectAllStatement();
+            SourceDeletedSelectStatement = this.GetDeletedAtSourceSelectStatement();
+            DeleteStatement = this.GetDeleteStatement();
+        }
+
         MergeNewOrUpdateStatement = this.GetNewOrUpdatedMergeStatement(DisableTargetIdentityInsert, DisableConstraintCheck);
         FullSyncReconcileStatement = this.GetFullSyncReconcileStatement(DisableTargetIdentityInsert, DisableConstraintCheck);
-        DeleteStatement = this.GetDeleteStatement();
         DropNewOrUpdatedTableStatement = SyncNewOrUpdatedTableName.GetDropStatement();
         DropDeletedTableStatement = SyncDeletedTableName.GetDropStatement();
         ClearTargetTableStatement = this.GetClearTargetTableStatement(UseDeleteInsteadOfTruncate, ReferencingTables);
@@ -154,13 +188,24 @@ public record TableSchema
         bool useUnixEpochVersion = false
         )
     {
-        var columns = sourceConn.GetColumns(syncTable.Source);
+        if (syncTable.SourceQuery is null && syncTable.SeedSourceQuery is not null)
+        {
+            throw new SourceQueryValidationException(
+                string.Concat(syncTable.Source, " to ", syncTable.Target),
+                "SeedSourceQuery is configured but SourceQuery is not; SeedSourceQuery requires SourceQuery."
+                );
+        }
+
+        var sourceColumns = sourceConn.GetColumns(syncTable.Source);
+        var columns = syncTable.SourceQuery is null
+            ? sourceColumns
+            : sourceConn.GetSourceQueryColumns(targetConn, syncTable, sourceColumns);
         var targetVersion = targetConn.GetTargetVersion(syncTable.Target);
         var referencingTables = targetConn.GetReferencingTables(syncTable.Target);
         var useDeleteInsteadOfTruncate = syncTable.DeleteInsteadOfTruncate || referencingTables.Length > 0;
         var sourceVersion = useUnixEpochVersion
             ? sourceConn.GetUnixEpochSourceVersion(syncTable.Source)
-            : sourceConn.GetSourceVersion(syncTable.Source, globalChangeTracking, columns);
+            : sourceConn.GetSourceVersion(syncTable.Source, globalChangeTracking, sourceColumns);
         return new TableSchema(
             syncTable,
             columns,
@@ -169,7 +214,8 @@ public record TableSchema
             batchSize,
             useSnapshotIsolationSeed,
             referencingTables,
-            useDeleteInsteadOfTruncate
+            useDeleteInsteadOfTruncate,
+            [.. sourceColumns.Where(column => column.IsPrimary)]
             );
     }
 }

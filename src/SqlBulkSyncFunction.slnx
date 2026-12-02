@@ -4,5 +4,6 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
+  <Project Path="SqlBulkSyncFunction.Tests/SqlBulkSyncFunction.Tests.csproj" />
   <Project Path="SqlBulkSyncFunction/SqlBulkSyncFunction.csproj" />
 </Solution>
