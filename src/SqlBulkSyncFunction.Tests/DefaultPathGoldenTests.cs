@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using SqlBulkSyncFunction.Models.Schema;
@@ -25,11 +24,7 @@ public partial class DefaultPathGoldenTests
         var actual = Normalize(BuildDefaultPathDump());
         var goldenPath = GetGoldenPath();
 
-        if (!File.Exists(goldenPath))
-        {
-            File.WriteAllText(goldenPath, actual);
-            Assert.Fail($"Golden file created at {goldenPath}; verify and re-run.");
-        }
+        Assert.True(File.Exists(goldenPath), $"Golden file not found at {goldenPath}.");
 
         var expected = Normalize(File.ReadAllText(goldenPath));
         Assert.Equal(expected, actual);
@@ -89,8 +84,10 @@ public partial class DefaultPathGoldenTests
     private static string Normalize(string text)
         => text.Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd('\n');
 
-    private static string GetGoldenPath([CallerFilePath] string sourceFilePath = "")
-        => Path.Combine(Path.GetDirectoryName(sourceFilePath)!, "Snapshots", "DefaultPath.verified.txt");
+    // Copied to the output directory by the test project; CallerFilePath is unusable
+    // because ContinuousIntegrationBuild maps source paths to /_/ on CI.
+    private static string GetGoldenPath()
+        => Path.Combine(AppContext.BaseDirectory, "Snapshots", "DefaultPath.verified.txt");
 
     [GeneratedRegex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")]
     private static partial Regex GuidRegex();

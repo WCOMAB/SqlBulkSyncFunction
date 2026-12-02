@@ -10,6 +10,9 @@
     <PackageReference Include="xunit.v3" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="Snapshots/**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../SqlBulkSyncFunction/SqlBulkSyncFunction.csproj" />
   </ItemGroup>
 </Project>
