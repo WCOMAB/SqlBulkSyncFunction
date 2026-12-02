@@ -601,18 +601,21 @@ public static class SchemaExtensions
                     triggerPrimaryKeyColumns
                     );
 
-                var names = sourceConn.GetSourceQueryResultColumnNames(
-                    string.Concat(
-                        SqlStatementExtensions.GetChangeSetHeader(
-                            syncTable.Source,
-                            sourcePrimaryKeyColumns,
-                            ChangeSetMode.Empty,
-                            -1,
-                            useSnapshotIsolation: true
-                            ),
-                        "\r\n\r\n",
-                        SqlStatementExtensions.GetTriggerChangeSetCreateStatement(trigger)
+                var validationHeader = string.Concat(
+                    SqlStatementExtensions.GetChangeSetHeader(
+                        syncTable.Source,
+                        sourcePrimaryKeyColumns,
+                        ChangeSetMode.Empty,
+                        -1,
+                        useSnapshotIsolation: true
                         ),
+                    "\r\n\r\n",
+                    SqlStatementExtensions.GetTriggerChangeSetCreateStatement(trigger)
+                    );
+
+                // Raw query first for clear errors (unnamed / duplicate / missing key columns) ...
+                var names = sourceConn.GetSourceQueryResultColumnNames(
+                    validationHeader,
                     configuredTrigger.Query,
                     scope,
                     label,
@@ -620,6 +623,15 @@ public static class SchemaExtensions
                     );
 
                 _ = EnsureContainsPrimaryKeyColumns(names, sourcePrimaryKeyColumns, scope, label);
+
+                // ... then exactly as embedded at runtime (derived table: no CTE, ORDER BY or OPTION).
+                _ = sourceConn.GetSourceQueryResultColumnNames(
+                    validationHeader,
+                    SqlStatementExtensions.GetTriggerMappingSelectStatement(trigger, sourcePrimaryKeyColumns),
+                    scope,
+                    string.Concat(label, " (embedded as derived table: no CTE, ORDER BY or OPTION)"),
+                    SqlStatementExtensions.TriggerValidationFooter
+                    );
 
                 return trigger;
             }

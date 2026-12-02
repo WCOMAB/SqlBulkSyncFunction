@@ -287,7 +287,10 @@ public record TableSchema
             ? sourceConn.GetUnixEpochSourceVersion(syncTable.Source)
             : sourceConn.GetSourceVersion(syncTable.Source, globalChangeTracking, sourceColumns);
         return new TableSchema(
-            syncTable,
+            // FullSync (Unix epoch versions) reads everything: no triggers / target candidates, no extended change set.
+            useUnixEpochVersion
+                ? syncTable with { SourceQueryTriggers = null, TargetCandidateQuery = null }
+                : syncTable,
             columns,
             sourceVersion,
             targetVersion,

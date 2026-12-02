@@ -107,11 +107,12 @@ public class SourceQueryTriggerStatementTests
         Assert.Contains("PRIMARY KEY CLUSTERED ([CategoryId])", header, StringComparison.Ordinal);
         Assert.Contains("FROM CHANGETABLE(CHANGES source.[Category], 42) AS ct;", header, StringComparison.Ordinal);
         Assert.Contains("IF @@ROWCOUNT > 0\nINSERT INTO #ChangeSet ([Id], [SYS_CHANGE_OPERATION])", header, StringComparison.Ordinal);
-        Assert.Contains("SELECT  DISTINCT q.[Id],", header, StringComparison.Ordinal);
+        Assert.Contains("SELECT  DISTINCT q.[Id]\n", header, StringComparison.Ordinal);
+        Assert.Contains("SELECT  m.[Id],", header, StringComparison.Ordinal);
         Assert.Contains("N'T'", header, StringComparison.Ordinal);
-        Assert.Contains(MappingQuery + "\n        ) AS q", header, StringComparison.Ordinal);
-        Assert.Contains("q.[Id] IS NOT NULL", header, StringComparison.Ordinal);
-        Assert.Contains("WHERE cs.[Id] = q.[Id]", header, StringComparison.Ordinal);
+        Assert.Contains(MappingQuery + "\n    ) AS q\n        ) AS m", header, StringComparison.Ordinal);
+        Assert.Contains("m.[Id] IS NOT NULL", header, StringComparison.Ordinal);
+        Assert.Contains("WHERE cs.[Id] = m.[Id]", header, StringComparison.Ordinal);
         Assert.EndsWith("DROP TABLE #TriggerChangeSet;';", header, StringComparison.Ordinal);
 
         // Own changes are inserted before trigger keys, so NOT EXISTS keeps the own operation.
@@ -122,20 +123,35 @@ public class SourceQueryTriggerStatementTests
     }
 
     [Fact]
+    public void MappingSelectIsTheStatementEmbeddedAtRuntime()
+    {
+        var trigger = Trigger(MappingQuery + ";\r\n");
+        Column[] key = [TestData.IdentityKeyColumns()[0]];
+
+        var mapping = SqlStatementExtensions.GetTriggerMappingSelectStatement(trigger, key);
+
+        Assert.Equal(
+            "SELECT  DISTINCT q.[Id]\n    FROM (\n" + MappingQuery + "\n    ) AS q",
+            Lf(mapping)
+            );
+        Assert.Contains(mapping, SqlStatementExtensions.GetTriggerChangeSetStatement(trigger, key, 42), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void TriggerHeaderSupportsCompositeKeys()
     {
-        var header = SqlStatementExtensions.GetChangeSetHeader(
+        var header = Lf(SqlStatementExtensions.GetChangeSetHeader(
             "source.[Test]",
             TestData.CompositeKeyColumns()[..2],
             ChangeSetMode.Changes,
             0,
             false,
             [Trigger()]
-            );
+            ));
 
-        Assert.Contains("SELECT  DISTINCT q.[A], q.[B],", header, StringComparison.Ordinal);
-        Assert.Contains("q.[A] IS NOT NULL AND q.[B] IS NOT NULL", header, StringComparison.Ordinal);
-        Assert.Contains("WHERE cs.[A] = q.[A] AND cs.[B] = q.[B]", header, StringComparison.Ordinal);
+        Assert.Contains("SELECT  DISTINCT q.[A], q.[B]\n", header, StringComparison.Ordinal);
+        Assert.Contains("m.[A] IS NOT NULL AND m.[B] IS NOT NULL", header, StringComparison.Ordinal);
+        Assert.Contains("WHERE cs.[A] = m.[A] AND cs.[B] = m.[B]", header, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -908,7 +908,7 @@ public static class SqlStatementExtensions
         var triggerKeyList = GetQuotedColumnList(trigger.PrimaryKeyColumns);
         var notNull = string.Join(
             " AND ",
-            sourcePrimaryKeyColumns.Select(column => string.Concat("q.", column.QuoteName, " IS NOT NULL"))
+            sourcePrimaryKeyColumns.Select(column => string.Concat("m.", column.QuoteName, " IS NOT NULL"))
             );
 
         return $"""
@@ -919,21 +919,33 @@ public static class SqlStatementExtensions
 
             IF @@ROWCOUNT > 0
             INSERT INTO #ChangeSet ({GetQuotedColumnList(sourcePrimaryKeyColumns)}, [SYS_CHANGE_OPERATION])
-                SELECT  DISTINCT {GetQuotedColumnList(sourcePrimaryKeyColumns, "q.")},
+                SELECT  {GetQuotedColumnList(sourcePrimaryKeyColumns, "m.")},
                         N'T'
                     FROM (
-            {TrimQuery(trigger.Query)}
-                    ) AS q
+            {GetTriggerMappingSelectStatement(trigger, sourcePrimaryKeyColumns)}
+                    ) AS m
                     WHERE   {notNull} AND
                             NOT EXISTS (
                                 SELECT 1
                                     FROM #ChangeSet AS cs
-                                    WHERE {GetKeyEquality(sourcePrimaryKeyColumns, "cs", "q")}
+                                    WHERE {GetKeyEquality(sourcePrimaryKeyColumns, "cs", "m")}
                             );
 
             DROP TABLE #TriggerChangeSet;
             """;
     }
+
+    /// <summary>
+    /// The trigger mapping query exactly as embedded at runtime (a derived table projecting the synced table's source primary key);
+    /// also compiled during validation so a mapping query that can't be embedded (CTE, <c>ORDER BY</c>, <c>OPTION</c>, missing key) fails up front.
+    /// </summary>
+    public static string GetTriggerMappingSelectStatement(SourceQueryTrigger trigger, Column[] sourcePrimaryKeyColumns)
+        => $"""
+            SELECT  DISTINCT {GetQuotedColumnList(sourcePrimaryKeyColumns, "q.")}
+                FROM (
+            {TrimQuery(trigger.Query)}
+                ) AS q
+            """;
 
     /// <summary>
     /// Adds keys from <see cref="TargetCandidatesTableName"/> to <see cref="ChangeSetTableName"/> with operation <c>C</c>.

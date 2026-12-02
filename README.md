@@ -71,7 +71,7 @@ The function is configured through Azure App Settings / Environment variables, y
 >
 > **SourceQueryTables**: Omit to keep the default table sync, which copies all source columns. When set for a table, every source read for that table goes through your query, wrapped in a generated header and footer:
 >
-> 1. **Header**: creates the temp table `#ChangeSet` with the source primary key columns (same type and collation, clustered primary key) plus `SYS_CHANGE_OPERATION` (`I`/`U`). For incremental change-tracking sync, it holds the keys of rows inserted or updated since the last synced version (deletes excluded). For seed, the first sync and FullSync, it holds all source keys (`SYS_CHANGE_OPERATION` = `I`).
+> 1. **Header**: creates the temp table `#ChangeSet` with the source primary key columns (same type and collation, clustered primary key) plus `SYS_CHANGE_OPERATION`. For incremental change-tracking sync, it holds the keys of rows inserted or updated since the last synced version (`I`/`U`, deletes excluded). It also holds keys added by `SourceQueryTriggerTables` (`T`) and `SourceQueryTargetCandidateTables` (`C`). If your query filters on `SYS_CHANGE_OPERATION`, that filter applies to those keys too. For seed, the first sync and FullSync, it holds all source keys (`SYS_CHANGE_OPERATION` = `I`).
 > 2. **Your query**: should be driven by `#ChangeSet`, so only changed rows are read. It can join other tables and filter rows with `WHERE`.
 > 3. **Footer**: drops `#ChangeSet`.
 >
@@ -95,7 +95,7 @@ The function is configured through Azure App Settings / Environment variables, y
 > - **Deletes**: on incremental sync, target rows whose key changed at source are deleted when the key is not returned by your query. That covers both rows deleted at source and rows your `WHERE`/`JOIN` now filters out. All other returned rows are merged.
 > - **Joined tables**: by default, change tracking only covers the configured source table, so a change in a **joined** table alone doesn't re-sync the base row. Use `SourceQueryTriggerTables` and `SourceQueryTargetCandidateTables` (below), schedule a periodic seed, or use FullSync.
 > - **Re-seed after changing the query**: changing the query only affects rows that change afterwards.
-> - **Message size**: the query is carried in the queued sync job message (queue messages are limited to 64 KB), so keep it reasonably sized.
+> - **Message size**: the source query, seed query, trigger mapping queries and target candidate query of every table are carried in the queued sync job message. Queue messages are limited to 64 KB, so keep them reasonably sized.
 >
 > **SeedSourceQueryTables**: Omit to run `SourceQueryTables` over a `#ChangeSet` of all source keys for seed, first sync and FullSync. Set it to a query without `#ChangeSet` for more efficient full loads of large tables. It must return the same columns as `SourceQueryTables`.
 >
@@ -107,7 +107,7 @@ The function is configured through Azure App Settings / Environment variables, y
 >
 > Trigger rules:
 >
-> - The mapping query is **one `SELECT`**, embedded as a derived table, so it can't use a CTE or `ORDER BY`. Extra columns are ignored, and `NULL` keys are skipped.
+> - The mapping query is **one `SELECT`**, embedded as a derived table, so it can't use a CTE, `ORDER BY` or `OPTION`. Validation compiles it as embedded, so these fail validation rather than the sync. Extra columns are ignored, and `NULL` keys are skipped.
 > - The trigger table must have a primary key and change tracking enabled. Grant the sync user `VIEW CHANGE TRACKING` and `SELECT` on it.
 > - Index the join columns used by the mapping query on the source, for example `Orders(CustomerId)`. Cost scales with the number of changed trigger keys and how many rows each maps to. Renaming a category used by a million rows re-syncs a million rows.
 > - Triggers are ignored for seed, the first sync and FullSync, which read everything anyway. They are validated on every sync, and a trigger table whose change tracking retention no longer covers the last synced version fails the table with a request to re-seed.

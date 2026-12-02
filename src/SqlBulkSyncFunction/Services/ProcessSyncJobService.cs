@@ -329,6 +329,7 @@ public partial class ProcessSyncJobService(
         finally
         {
             targetConn.DropSyncTables(tableSchema, scope, logger);
+            sourceConn.DropSourceChangeSetTables(tableSchema, scope, logger);
         }
     }
 }

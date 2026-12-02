@@ -435,6 +435,36 @@ public static class SqlCommandExtensions
     }
 
     /// <summary>
+    /// Best-effort drop of the extended change set temp tables (<c>#ChangeSet</c>, <c>#TargetCandidates</c>) left on the
+    /// source session when a sync fails between the new/updated and deleted selects.
+    /// </summary>
+    public static void DropSourceChangeSetTables(
+        this SqlConnection sourceConn,
+        TableSchema tableSchema,
+        object scope,
+        ILogger logger
+        )
+    {
+        if (!tableSchema.HasExtendedChangeSet)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = sourceConn.Execute(
+                commandType: CommandType.Text,
+                commandTimeout: 180,
+                sql: SqlStatementExtensions.ExtendedChangeSetFooter
+                );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "{Scope} Failed to drop source change set temp tables: {Message}", scope, ex.Message);
+        }
+    }
+
+    /// <summary>
     /// Runs the target candidate query on the target and bulk copies the returned keys into <c>#TargetCandidates</c>
     /// on the source session (temp table only; nothing is written to source tables).
     /// </summary>
