@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Dapper;
@@ -8,6 +9,7 @@ using Microsoft.Azure.Functions.Worker;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using SqlBulkSyncFunction.Helpers;
+using SqlBulkSyncFunction.Models.Job;
 using SqlBulkSyncFunction.Models.Schema;
 
 namespace SqlBulkSyncFunction.Functions;
@@ -63,9 +65,13 @@ public partial class GetSyncJobConfig
 
             targetConn.EnsureSyncSchemaAndTableExists($"config/{id}/{area}/schema", logger);
 
-            var tableSchemas = (
-                    syncJob.Tables ?? []
-                )
+            var resolvedTables = new List<SyncJobTable>();
+            foreach (var table in syncJob.Tables ?? [])
+            {
+                resolvedTables.Add(await sourceQueryBlobResolver.ResolveAsync(table, req.HttpContext.RequestAborted));
+            }
+
+            var tableSchemas = resolvedTables
                 .Select(
                     table => TableSchema.LoadSchema(
                         sourceConn,

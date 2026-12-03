@@ -20,6 +20,12 @@ public record SyncJobConfig
     public Dictionary<string, Dictionary<string, SyncJobConfigSourceQueryTrigger>> SourceQueryTriggerTables { get; init; } = [];
     /// <summary>Optional, per table. Query run on the target returning keys to re-evaluate at the source each incremental sync; requires <see cref="SourceQueryTables"/>.</summary>
     public Dictionary<string, string> SourceQueryTargetCandidateTables { get; init; } = [];
+    /// <summary>Optional, per table. Blob-stored alternative to <see cref="SourceQueryTables"/> (path + SHA-512).</summary>
+    public Dictionary<string, SyncJobConfigQueryBlob> SourceQueryBlobTables { get; init; } = [];
+    /// <summary>Optional, per table. Blob-stored alternative to <see cref="SeedSourceQueryTables"/> (path + SHA-512).</summary>
+    public Dictionary<string, SyncJobConfigQueryBlob> SeedSourceQueryBlobTables { get; init; } = [];
+    /// <summary>Optional, per table. Blob-stored alternative to <see cref="SourceQueryTargetCandidateTables"/> (path + SHA-512).</summary>
+    public Dictionary<string, SyncJobConfigQueryBlob> SourceQueryTargetCandidateBlobTables { get; init; } = [];
     public int? BatchSize { get; init; }
     public bool UseSnapshotIsolationSeed { get; init; }
     public bool UseApplicationIntentReadOnlySeed { get; init; }

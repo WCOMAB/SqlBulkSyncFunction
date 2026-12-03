@@ -1,6 +1,7 @@
 using System;
 using Azure.Data.Tables;
 using Azure.Monitor.OpenTelemetry.Exporter;
+using Azure.Storage.Blobs;
 using Microsoft.Azure.Functions.Worker.OpenTelemetry;
 using Microsoft.Extensions.Azure;
 using Microsoft.Extensions.Configuration;
@@ -43,6 +44,8 @@ await new HostBuilder()
                         return new TableServiceClient(connectionString);
                     })
                 .AddSingleton<SchemaTrackingExportService>()
+                .AddSingleton<ISourceQueryBlobResolver>(
+                    static serviceProvider => new SourceQueryBlobResolver(serviceProvider.GetRequiredService<BlobServiceClient>()))
                 .AddAzureClients(
                     static az => {
                         var connectionString = System.Environment.GetEnvironmentVariable("AzureWebJobsStorage");

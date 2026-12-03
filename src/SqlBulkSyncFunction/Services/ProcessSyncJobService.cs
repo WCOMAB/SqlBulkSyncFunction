@@ -15,7 +15,8 @@ namespace SqlBulkSyncFunction.Services;
 
 public partial class ProcessSyncJobService(
     ILogger<ProcessSyncJobService> logger,
-    QueueServiceClient queueServiceClient
+    QueueServiceClient queueServiceClient,
+    ISourceQueryBlobResolver sourceQueryBlobResolver
     ) : IProcessSyncJobService
 {
     private readonly QueueClient _queueClient = GetSyncProgressQueueClient(queueServiceClient);
@@ -80,9 +81,22 @@ public partial class ProcessSyncJobService(
             LogFetchingTableSchemas(schedule, id, area);
             var schemaStopWatch = Stopwatch.StartNew();
             var exceptions = new List<Exception>();
-            var tableSchemas = (
-                    syncJob.Tables ?? []
-                )
+            var resolvedTables = new List<SyncJobTable>();
+            foreach (var table in syncJob.Tables ?? [])
+            {
+                try
+                {
+                    resolvedTables.Add(await sourceQueryBlobResolver.ResolveAsync(table, cancellationToken));
+                }
+                catch (SourceQueryValidationException ex)
+                {
+                    // Opt-in blob query missing or failed verification: skip only this table, same as schema validation below.
+                    LogSyncException(ex, schedule, id, area, ex.TableScope, TimeSpan.Zero, ex.Message);
+                    exceptions.Add(ex);
+                }
+            }
+
+            var tableSchemas = resolvedTables
                 .Select(
                     table =>
                     {

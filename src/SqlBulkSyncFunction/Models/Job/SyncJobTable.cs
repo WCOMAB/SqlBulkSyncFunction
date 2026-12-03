@@ -14,6 +14,9 @@ namespace SqlBulkSyncFunction.Models.Job;
 /// <param name="SeedSourceQuery">Optional custom seed / full-load query (no <c>#ChangeSet</c>); only used together with <paramref name="SourceQuery"/>.</param>
 /// <param name="SourceQueryTriggers">Optional trigger tables whose changes re-evaluate rows of the source query table.</param>
 /// <param name="TargetCandidateQuery">Optional query run on the target returning keys to re-evaluate at the source.</param>
+/// <param name="SourceQueryBlob">Optional blob-stored <paramref name="SourceQuery"/>; resolved into it before the schema is loaded.</param>
+/// <param name="SeedSourceQueryBlob">Optional blob-stored <paramref name="SeedSourceQuery"/>; resolved into it before the schema is loaded.</param>
+/// <param name="TargetCandidateQueryBlob">Optional blob-stored <paramref name="TargetCandidateQuery"/>; resolved into it before the schema is loaded.</param>
 public record SyncJobTable(
     string Id,
     string Source,
@@ -25,5 +28,8 @@ public record SyncJobTable(
     string SourceQuery = null,
     string SeedSourceQuery = null,
     SyncJobTableSourceQueryTrigger[] SourceQueryTriggers = null,
-    string TargetCandidateQuery = null
+    string TargetCandidateQuery = null,
+    SyncJobQueryBlob SourceQueryBlob = null,
+    SyncJobQueryBlob SeedSourceQueryBlob = null,
+    SyncJobQueryBlob TargetCandidateQueryBlob = null
     );
