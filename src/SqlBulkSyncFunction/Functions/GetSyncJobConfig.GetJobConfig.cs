@@ -44,9 +44,16 @@ public partial class GetSyncJobConfig
                         SeedSourceQuery: jobConfig.SeedSourceQueryTables.GetNonBlankValueOrDefault(value.Key),
                         SourceQueryTriggers: syncJobTables[value.Key].SourceQueryTriggers?.ToDictionary(
                             trigger => trigger.Id,
-                            trigger => new SyncJobConfigTableTriggerDto(trigger.Source, trigger.Query)
+                            trigger => new SyncJobConfigTableTriggerDto(
+                                trigger.Source,
+                                trigger.Query,
+                                SyncJobConfigQueryBlobDto.From(trigger.QueryBlob)
+                                )
                             ),
-                        TargetCandidateQuery: syncJobTables[value.Key].TargetCandidateQuery
+                        TargetCandidateQuery: syncJobTables[value.Key].TargetCandidateQuery,
+                        SourceQueryBlob: SyncJobConfigQueryBlobDto.From(syncJobTables[value.Key].SourceQueryBlob),
+                        SeedSourceQueryBlob: SyncJobConfigQueryBlobDto.From(syncJobTables[value.Key].SeedSourceQueryBlob),
+                        TargetCandidateQueryBlob: SyncJobConfigQueryBlobDto.From(syncJobTables[value.Key].TargetCandidateQueryBlob)
                     )
                 ) ?? [];
             return new OkObjectResult(

@@ -14,6 +14,11 @@ namespace SqlBulkSyncFunction.Models.Job;
 /// <param name="ReseedTargetIdentityAfterClear">Whether DBCC CHECKIDENT runs after clearing the target during seed.</param>
 /// <param name="SourceQuery">Opt-in custom source query; omitted from JSON when not configured.</param>
 /// <param name="SeedSourceQuery">Opt-in custom seed / full-load query; omitted from JSON when not configured.</param>
+/// <param name="SourceQueryTriggers">Opt-in trigger tables; omitted from JSON when not configured.</param>
+/// <param name="TargetCandidateQuery">Opt-in target candidate query; omitted from JSON when not configured.</param>
+/// <param name="SourceQueryBlob">Blob-stored source query reference; omitted from JSON when not configured.</param>
+/// <param name="SeedSourceQueryBlob">Blob-stored seed query reference; omitted from JSON when not configured.</param>
+/// <param name="TargetCandidateQueryBlob">Blob-stored target candidate query reference; omitted from JSON when not configured.</param>
 public record SyncJobConfigTableDto(
     [property: JsonPropertyName("source")] string Source,
     [property: JsonPropertyName("target")] string Target,
@@ -24,7 +29,10 @@ public record SyncJobConfigTableDto(
     [property: JsonPropertyName("sourceQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string SourceQuery = null,
     [property: JsonPropertyName("seedSourceQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string SeedSourceQuery = null,
     [property: JsonPropertyName("sourceQueryTriggers"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, SyncJobConfigTableTriggerDto> SourceQueryTriggers = null,
-    [property: JsonPropertyName("targetCandidateQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string TargetCandidateQuery = null
+    [property: JsonPropertyName("targetCandidateQuery"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string TargetCandidateQuery = null,
+    [property: JsonPropertyName("sourceQueryBlob"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SyncJobConfigQueryBlobDto SourceQueryBlob = null,
+    [property: JsonPropertyName("seedSourceQueryBlob"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SyncJobConfigQueryBlobDto SeedSourceQueryBlob = null,
+    [property: JsonPropertyName("targetCandidateQueryBlob"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SyncJobConfigQueryBlobDto TargetCandidateQueryBlob = null
 );
 
 /// <summary>
@@ -32,10 +40,27 @@ public record SyncJobConfigTableDto(
 /// </summary>
 /// <param name="Table">Resolved trigger source table; null when unresolved.</param>
 /// <param name="Query">Mapping query reading <c>#TriggerChangeSet</c>.</param>
+/// <param name="QueryBlob">Blob-stored mapping query reference; omitted from JSON when not configured.</param>
 public record SyncJobConfigTableTriggerDto(
     [property: JsonPropertyName("table")] string Table,
-    [property: JsonPropertyName("query")] string Query
+    [property: JsonPropertyName("query")] string Query,
+    [property: JsonPropertyName("queryBlob"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SyncJobConfigQueryBlobDto QueryBlob = null
 );
+
+/// <summary>
+/// Response DTO for a blob-stored query reference (the blob content is not read by the config endpoint).
+/// </summary>
+/// <param name="Path">Blob name within the <c>syncjobconfig</c> container.</param>
+/// <param name="Sha512">Configured SHA-512 hash of the blob's raw bytes.</param>
+public record SyncJobConfigQueryBlobDto(
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("sha512")] string Sha512
+)
+{
+    /// <summary>Maps a blob reference; <c>null</c> stays <c>null</c>.</summary>
+    public static SyncJobConfigQueryBlobDto From(SyncJobQueryBlob blob)
+        => blob is null ? null : new(blob.Path, blob.Sha512);
+}
 
 /// <summary>
 /// Response DTO for sync job config API.

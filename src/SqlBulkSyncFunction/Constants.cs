@@ -134,6 +134,11 @@ public static class Constants
         /// Blob container for schema tracking export requests, jobs, response ZIPs, and result metadata.
         /// </summary>
         public const string Export = "export";
+
+        /// <summary>
+        /// Blob container for opt-in blob-stored queries (<c>*BlobTables</c> settings), verified by SHA-512 before use.
+        /// </summary>
+        public const string SyncJobConfig = "syncjobconfig";
     }
 
     /// <summary>

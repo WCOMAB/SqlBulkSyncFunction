@@ -9,7 +9,8 @@ public partial class GetSyncJobConfig(
     ILogger<GetSyncJobConfig> logger,
     IOptions<SyncJobsConfig> syncJobsConfig,
     ITokenCacheService tokenCacheService,
-    SchemaTrackingExportService schemaTrackingExportService
+    SchemaTrackingExportService schemaTrackingExportService,
+    ISourceQueryBlobResolver sourceQueryBlobResolver
     )
 {
 }

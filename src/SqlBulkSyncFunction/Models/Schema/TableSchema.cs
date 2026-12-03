@@ -228,6 +228,15 @@ public record TableSchema
     {
         var scope = string.Concat(syncTable.Source, " to ", syncTable.Target);
 
+        // Never let an unresolved blob query fall back to the default all-columns table sync.
+        if (syncTable.HasQueryBlobs())
+        {
+            throw new SourceQueryValidationException(
+                scope,
+                "a blob-stored query was not resolved; resolve query blobs (ISourceQueryBlobResolver) before loading the schema."
+                );
+        }
+
         if (syncTable.SourceQuery is null)
         {
             if (syncTable.SeedSourceQuery is not null)

@@ -115,6 +115,24 @@ public static class SyncJobConfigExtensions
             StringComparer.OrdinalIgnoreCase
         );
 
+        var sourceQueryBlobTables = job.SourceQueryBlobTables?.ToLookup(
+            key => key.Key,
+            value => value.Value,
+            StringComparer.OrdinalIgnoreCase
+        );
+
+        var seedSourceQueryBlobTables = job.SeedSourceQueryBlobTables?.ToLookup(
+            key => key.Key,
+            value => value.Value,
+            StringComparer.OrdinalIgnoreCase
+        );
+
+        var sourceQueryTargetCandidateBlobTables = job.SourceQueryTargetCandidateBlobTables?.ToLookup(
+            key => key.Key,
+            value => value.Value,
+            StringComparer.OrdinalIgnoreCase
+        );
+
         var sourceTableLookup = job.Tables.ToLookup(
             key => key.Key,
             value => value.Value,
@@ -137,9 +155,34 @@ public static class SyncJobConfigExtensions
                 sourceQueryTables.GetNonBlankValueOrDefault(sourceTable.Key),
                 seedSourceQueryTables.GetNonBlankValueOrDefault(sourceTable.Key),
                 sourceQueryTriggerTables.ToSourceQueryTriggers(sourceTable.Key, sourceTableLookup),
-                sourceQueryTargetCandidateTables.GetNonBlankValueOrDefault(sourceTable.Key)
+                sourceQueryTargetCandidateTables.GetNonBlankValueOrDefault(sourceTable.Key),
+                sourceQueryBlobTables.ToQueryBlob(sourceTable.Key),
+                seedSourceQueryBlobTables.ToQueryBlob(sourceTable.Key),
+                sourceQueryTargetCandidateBlobTables.ToQueryBlob(sourceTable.Key)
             )
         )];
+    }
+
+    private static SyncJobQueryBlob ToQueryBlob(this ILookup<string, SyncJobConfigQueryBlob> lookup, string key)
+        => lookup?[key].FirstOrDefault(value => value is not null) is { } blob
+            ? ToQueryBlob(blob.Path, blob.Sha512)
+            : null;
+
+    /// <summary>
+    /// Maps a configured blob path / hash pair to a <see cref="SyncJobQueryBlob"/>; <c>null</c> when both are blank.
+    /// Values are trimmed and a leading <c>/</c> is removed from the path. Incomplete pairs are kept and fail validation (never here).
+    /// </summary>
+    public static SyncJobQueryBlob ToQueryBlob(string path, string sha512)
+    {
+        var normalizedPath = path?.Trim().TrimStart('/').Trim();
+        var normalizedSha512 = sha512?.Trim();
+
+        return string.IsNullOrEmpty(normalizedPath) && string.IsNullOrEmpty(normalizedSha512)
+            ? null
+            : new SyncJobQueryBlob(
+                string.IsNullOrEmpty(normalizedPath) ? null : normalizedPath,
+                string.IsNullOrEmpty(normalizedSha512) ? null : normalizedSha512
+                );
     }
 
     /// <summary>
@@ -164,7 +207,8 @@ public static class SyncJobConfigExtensions
                         : sourceTableLookup[trigger.Key].FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)),
                     trigger.Value?.Query is { } query && !string.IsNullOrWhiteSpace(query)
                         ? query
-                        : null
+                        : null,
+                    ToQueryBlob(trigger.Value?.QueryBlobPath, trigger.Value?.QueryBlobSha512)
                     )
                 )
             .ToArray();

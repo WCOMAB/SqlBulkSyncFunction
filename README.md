@@ -47,6 +47,11 @@ The function is configured through Azure App Settings / Environment variables, y
 | `SyncJobsConfig__Jobs__[key]__SourceQueryTriggerTables__[key]__[trigger]__Query` | Optional, per table and trigger, requires `SourceQueryTables`. Maps changed keys of a related table (`#TriggerChangeSet`) to keys of this table, so they are re-evaluated. | `SELECT t.[Id] FROM #TriggerChangeSet AS tc INNER JOIN dbo.[MyTable] AS t ON t.[CategoryId] = tc.[Id]` |
 | `SyncJobsConfig__Jobs__[key]__SourceQueryTriggerTables__[key]__[trigger]__Table` | Optional. Trigger source table; defaults to the `Tables` entry with the same key as `[trigger]`.                                       | `dbo.[Category]`                                                             |
 | `SyncJobsConfig__Jobs__[key]__SourceQueryTargetCandidateTables__[key]`     | Optional, per table, requires `SourceQueryTables`. Query run on the **target** returning keys to re-evaluate at the source on every incremental sync. | `SELECT [Id] FROM dbo.[MyTable] WHERE [Created] < DATEADD(year, -2, GETDATE())` |
+| `SyncJobsConfig__Jobs__[key]__SourceQueryBlobTables__[key]__Path`          | Optional opt-in, per table. Loads `SourceQueryTables` from a blob in the `syncjobconfig` container instead of inline config (see **Blob queries**). | `SyncJobsConfig/Jobs/MySync/Tables/MyTable/SourceQuery.sql`                  |
+| `SyncJobsConfig__Jobs__[key]__SourceQueryBlobTables__[key]__Sha512`        | Required with `Path`. SHA-512 hash of the blob's exact bytes, 128 hex characters (any case).                                                        | `11F45C19CF89…E692D5A113`                                                    |
+| `SyncJobsConfig__Jobs__[key]__SeedSourceQueryBlobTables__[key]__Path` / `__Sha512` | Optional. Blob alternative to `SeedSourceQueryTables`.                                                                                     | `SyncJobsConfig/Jobs/MySync/Tables/MyTable/SeedSourceQuery.sql`              |
+| `SyncJobsConfig__Jobs__[key]__SourceQueryTriggerTables__[key]__[trigger]__QueryBlobPath` / `__QueryBlobSha512` | Optional. Blob alternative to the trigger's `Query`.                                                           | `SyncJobsConfig/Jobs/MySync/Tables/MyTable/Triggers/Category.sql`            |
+| `SyncJobsConfig__Jobs__[key]__SourceQueryTargetCandidateBlobTables__[key]__Path` / `__Sha512` | Optional. Blob alternative to `SourceQueryTargetCandidateTables`.                                                       | `SyncJobsConfig/Jobs/MySync/Tables/MyTable/TargetCandidateQuery.sql`         |
 
 
 > Note:
@@ -95,7 +100,7 @@ The function is configured through Azure App Settings / Environment variables, y
 > - **Deletes**: on incremental sync, target rows whose key changed at source are deleted when the key is not returned by your query. That covers both rows deleted at source and rows your `WHERE`/`JOIN` now filters out. All other returned rows are merged.
 > - **Joined tables**: by default, change tracking only covers the configured source table, so a change in a **joined** table alone doesn't re-sync the base row. Use `SourceQueryTriggerTables` and `SourceQueryTargetCandidateTables` (below), schedule a periodic seed, or use FullSync.
 > - **Re-seed after changing the query**: changing the query only affects rows that change afterwards.
-> - **Message size**: the source query, seed query, trigger mapping queries and target candidate query of every table are carried in the queued sync job message. Queue messages are limited to 64 KB, so keep them reasonably sized.
+> - **Message size**: the source query, seed query, trigger mapping queries and target candidate query of every table are carried in the queued sync job message. Queue messages are limited to 64 KB, so keep them reasonably sized, or use **Blob queries** (below): only the blob path and hash are queued.
 >
 > **SeedSourceQueryTables**: Omit to run `SourceQueryTables` over a `#ChangeSet` of all source keys for seed, first sync and FullSync. Set it to a query without `#ChangeSet` for more efficient full loads of large tables. It must return the same columns as `SourceQueryTables`.
 >
@@ -118,6 +123,21 @@ The function is configured through Azure App Settings / Environment variables, y
 > - Keep the query selective, and index its columns on the target. Candidates are re-evaluated on every sync, so return only rows that are really suspect.
 > - The query sees the target as it is when the table starts syncing. Changes from tables synced later in the same run are picked up on the next run.
 > - Tables with candidates are never skipped as "already up to date", because time-based filters can change without any source change.
+>
+> **Blob queries**: Any of the four queries above can be kept in a `.sql` file instead of a long single-line setting. Upload the file as a blob to the `syncjobconfig` container of the function's `AzureWebJobsStorage` account (created on first use), then configure its blob name (`Path`) and the SHA-512 hash of the file (`Sha512`) instead of the inline query. The hash pins the exact content: an edited or tampered blob is never used.
+>
+> - **Compute the hash** of the exact file you upload, then upload it:
+>
+>   ```powershell
+>   (Get-FileHash -Algorithm SHA512 .\SourceQuery.sql).Hash
+>   az storage blob upload --account-name mystorage --container-name syncjobconfig --name SyncJobsConfig/Jobs/MySync/Tables/MyTable/SourceQuery.sql --file .\SourceQuery.sql --overwrite --auth-mode login
+>   ```
+>
+>   `sha512sum SourceQuery.sql` gives the same hash in lower case; either case is accepted. The hash covers every byte, so CRLF and LF line endings (watch `git` `autocrlf`) or a UTF-8 BOM give different hashes. A UTF-8 BOM is stripped from the query text after verification.
+> - **Configure one or the other**: an inline query and a blob for the same query, a `Path` without `Sha512` (the hash is required), or a `Sha512` without `Path` fail validation. A blob query counts as configured wherever another setting requires `SourceQueryTables`.
+> - **Failures are per table**: a missing blob, a hash mismatch, invalid UTF-8, a blank file or a file over 1 MiB fail only that table's validation, before any of its data is touched. Other tables still sync, and the job reports the failure. The table never falls back to the default table sync.
+> - **Fetched once**: blobs are downloaded when a sync job runs (not when it's queued), and each path and hash pair is fetched once and then cached for the lifetime of the function instance. To change a query, upload the new file and update `Sha512`; the new hash is fetched on the next run. Re-uploading a file without changing `Sha512` makes that table fail with a hash mismatch, unless an instance already has the old content cached.
+> - `GET config/{area}/{id}` shows the configured `path` and `sha512`, not the query text.
 >
 >
 > Configuration from KeyVault replace `__` with `--` i.e. `SyncJobsConfig--Jobs--MySync--Tables--MyTable`
@@ -467,6 +487,13 @@ Optionally, add a seed / full-load query that skips building `#ChangeSet` over e
 
 ```json
 "SyncJobsConfig__Jobs__SyncTest__SeedSourceQueryTables__TestQuery": "SELECT t.[Id], t.[Description], c.[Name] AS [CategoryName], t.[Created] FROM source.[TestQuery] AS t LEFT JOIN source.[Category] AS c ON c.[Id] = t.[CategoryId] WHERE t.[IsDeleted] = 0"
+```
+
+Alternatively, keep the source query readable in a file (see **Blob queries**). Save the query above as `SourceQuery.sql`, upload it to the `syncjobconfig` container (for Azurite: `--connection-string UseDevelopmentStorage=true`), and replace `SourceQueryTables__TestQuery` with:
+
+```json
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryBlobTables__TestQuery__Path": "SyncJobsConfig/Jobs/SyncTest/Tables/TestQuery/SourceQuery.sql",
+"SyncJobsConfig__Jobs__SyncTest__SourceQueryBlobTables__TestQuery__Sha512": "<(Get-FileHash -Algorithm SHA512 .\\SourceQuery.sql).Hash>"
 ```
 
 Optionally, re-sync rows when their category changes (requires change tracking on `source.[Category]`, see above). `Category` isn't a key in `Tables`, so `Table` is set:
