@@ -1,6 +1,6 @@
 #!/usr/bin/env dotnet
 #:sdk Cake.Sdk@7.1.0
-#:package System.Security.Cryptography.Pkcs@10.0.16
+#:package System.Security.Cryptography.Pkcs@11.0.1
 #:property IncludeAdditionalFiles=./build/*.cs
 
 /*****************************
